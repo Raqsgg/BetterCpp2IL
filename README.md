@@ -1,5 +1,7 @@
 # Cpp2IL - Enhanced
 
+> **Fork notice (branch `il2cpp-reconstructor`):** Includes 5 reconstruction stages by **Raqsgg** (`JumpTableResolver`, `FlagConditionRecovery`, `annotated_ir`, `CSharpSourceOutputFormat` improvements, 80/80 tests in `Cpp2IL.Core.Tests`). See [RECONSTRUCTOR.md](RECONSTRUCTOR.md) (EN/RU) and companion [WorkTwo-Tools](https://github.com/Raqsgg/WorkTwo-Tools).
+
 ```
 ░░░░░░  ░░░░░░░ ░░░░░░░░ ░░░░░░░░ ░░░░░░░ ░░░░░░   ░░░░░░ ░░░░░░  ░░░░░░  ░░░░░░  ░░ ░░      
 ▒▒   ▒▒ ▒▒         ▒▒       ▒▒    ▒▒      ▒▒   ▒▒ ▒▒      ▒▒   ▒▒ ▒▒   ▒▒      ▒▒ ▒▒ ▒▒      
