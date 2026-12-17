@@ -262,6 +262,8 @@ public sealed class PE : Il2CppBinary
 
     public override long RawLength => raw.Length;
 
+    public override ulong ImageBase => peImageBase;
+
     public override ReadOnlySpan<byte> GetRawBinaryContent() => raw;
 
     public Stream ToStream() => new MemoryStream(raw, false);

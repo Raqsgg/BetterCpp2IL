@@ -1368,6 +1368,33 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 redundantComparison = FindFeedingComparison(block);
             }
 
+            // Detect guarded switch pattern: TwoWay bounds check (`cmp idx, max; ja default`)
+            // immediately followed by an IndirectJump dispatch block (`falseBlock`).
+            Block? guardedSwitchTrueBlock = null;
+            Block? guardedSwitchFalseBlock = null;
+            Instruction? guardedSwitchInstr = null;
+            SwitchJumpTable? guardedSwitchTable = null;
+            string? unwrappedSwitchExpr = null;
+            var unwrappedCaseOffset = 0;
+
+            if (lastInstr?.OpCode == OpCode.ConditionalJump && block.Successors.Count >= 2)
+            {
+                ResolveConditionalSuccessors(block, lastInstr, out guardedSwitchTrueBlock, out guardedSwitchFalseBlock);
+                if (TryMatchGuardedSwitch(guardedSwitchTrueBlock, guardedSwitchFalseBlock, out guardedSwitchInstr, out guardedSwitchTable))
+                {
+                    if (TryUnwrapCaseOffset(block, guardedSwitchInstr, guardedSwitchTable, redundantComparison, out var origExpr, out var offset))
+                    {
+                        unwrappedSwitchExpr = origExpr;
+                        unwrappedCaseOffset = offset;
+                    }
+                }
+                else
+                {
+                    guardedSwitchInstr = null;
+                    guardedSwitchTable = null;
+                }
+            }
+
             // Return value inlining: detect "returnValue = expr; return returnValue;" pattern
             if (lastInstr?.OpCode == OpCode.Return
                 && lastInstr.Operands.Count > 0 && lastInstr.Operands[0] is LocalVariable retLocal)
@@ -1453,7 +1480,52 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                     continue;
                 if (_boilerplateInstructionIndices.Contains(instruction.Index))
                     continue;
+                if (instruction.OpCode == OpCode.IndirectJump)
+                    continue;
                 GenerateInstruction(writer, instruction, ref indentLevel);
+            }
+
+            if (guardedSwitchInstr != null && guardedSwitchTable != null && guardedSwitchFalseBlock != null)
+            {
+                visitedBlocks.Add(guardedSwitchFalseBlock);
+                GenerateSwitchBlock(
+                    writer,
+                    guardedSwitchFalseBlock,
+                    guardedSwitchInstr,
+                    guardedSwitchTable,
+                    guardedSwitchTrueBlock,
+                    visitedBlocks,
+                    ref indentLevel,
+                    stopBlock,
+                    unwrappedSwitchExpr,
+                    unwrappedCaseOffset);
+                return;
+            }
+
+            if (lastInstr?.OpCode == OpCode.IndirectJump
+                && lastInstr.Operands.Count >= 2
+                && lastInstr.Operands[1] is SwitchJumpTable directTable)
+            {
+                string? directExpr = null;
+                var directOffset = 0;
+                if (TryUnwrapCaseOffset(block, lastInstr, directTable, null, out var origExpr, out var offset))
+                {
+                    directExpr = origExpr;
+                    directOffset = offset;
+                }
+
+                GenerateSwitchBlock(
+                    writer,
+                    block,
+                    lastInstr,
+                    directTable,
+                    null,
+                    visitedBlocks,
+                    ref indentLevel,
+                    stopBlock,
+                    directExpr,
+                    directOffset);
+                return;
             }
 
             if (lastInstr?.OpCode == OpCode.ConditionalJump && block.Successors.Count >= 2)
@@ -1626,6 +1698,551 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                     GenerateBlock(writer, successor, visitedBlocks, ref indentLevel, stopBlock);
             }
         }
+
+        private static void ResolveConditionalSuccessors(Block block, Instruction condJump, out Block trueBlock, out Block falseBlock)
+        {
+            Block? tBlock = null;
+            Block? fBlock = null;
+            if (condJump.Operands.Count > 0 && condJump.Operands[0] is Block jumpTarget)
+            {
+                tBlock = jumpTarget;
+                fBlock = block.Successors.FirstOrDefault(s => s != jumpTarget);
+            }
+
+            if (tBlock == null || fBlock == null)
+            {
+                tBlock = block.Successors.Count > 1 ? block.Successors[1] : block.Successors[0];
+                fBlock = block.Successors[0];
+            }
+
+            trueBlock = tBlock;
+            falseBlock = fBlock;
+        }
+
+        private bool TryMatchGuardedSwitch(
+            Block trueBlock,
+            Block falseBlock,
+            out Instruction switchInstr,
+            out SwitchJumpTable switchTable)
+        {
+            switchInstr = null!;
+            switchTable = null!;
+
+            if (falseBlock.Predecessors.Count != 1 || falseBlock.Instructions.Count == 0)
+                return false;
+
+            var last = falseBlock.Instructions[^1];
+            if (last.OpCode != OpCode.IndirectJump || last.Operands.Count < 2 || last.Operands[1] is not SwitchJumpTable table)
+                return false;
+
+            if (!ReferenceEquals(table.DefaultTarget, trueBlock))
+                return false;
+
+            // Ensure falseBlock contains no side-effecting pre-switch instructions.
+            var indexLocal = last.Operands[0] as LocalVariable;
+            foreach (var instr in falseBlock.Instructions)
+            {
+                if (ReferenceEquals(instr, last))
+                    continue;
+                if (instr.OpCode == OpCode.Nop || _boilerplateInstructionIndices.Contains(instr.Index))
+                    continue;
+                if (indexLocal != null && instr.OpCode == OpCode.Move && instr.Operands.Count >= 2
+                    && ReferenceEquals(instr.Operands[0], indexLocal))
+                    continue;
+                return false;
+            }
+
+            switchInstr = last;
+            switchTable = table;
+            return true;
+        }
+
+        private bool TryUnwrapCaseOffset(
+            Block guardBlock,
+            Instruction switchInstr,
+            SwitchJumpTable table,
+            Instruction? redundantCmp,
+            out string originalExpr,
+            out int caseOffset)
+        {
+            originalExpr = string.Empty;
+            caseOffset = 0;
+
+            if (table.CaseOffset == 0 || switchInstr.Operands.Count == 0 || switchInstr.Operands[0] is not LocalVariable idxLocal)
+                return false;
+
+            Instruction? defInstr = null;
+            object? origOperand = null;
+
+            foreach (var instr in guardBlock.Instructions)
+            {
+                if (!ReferenceEquals(instr.Destination, idxLocal))
+                    continue;
+
+                if (instr.OpCode == OpCode.Subtract && instr.Operands.Count >= 3
+                    && TryGetSignedIntConstant(instr.Operands[2], out var subVal) && subVal == table.CaseOffset)
+                {
+                    defInstr = instr;
+                    origOperand = instr.Operands[1];
+                }
+                else if (instr.OpCode == OpCode.Add && instr.Operands.Count >= 3
+                    && TryGetSignedIntConstant(instr.Operands[2], out var addVal) && addVal == -table.CaseOffset)
+                {
+                    defInstr = instr;
+                    origOperand = instr.Operands[1];
+                }
+                else
+                {
+                    return false;
+                }
+            }
+
+            if (defInstr == null || origOperand == null)
+                return false;
+
+            // Only unwrap if idxLocal is exclusively consumed by the guard comparison and the switch.
+            var cfg = _method.ControlFlowGraph!;
+            foreach (var b in cfg.Blocks)
+            {
+                foreach (var instr in b.Instructions)
+                {
+                    if (_boilerplateInstructionIndices.Contains(instr.Index))
+                        continue;
+                    if (ReferenceEquals(instr, defInstr) || ReferenceEquals(instr, switchInstr) || ReferenceEquals(instr, redundantCmp))
+                        continue;
+
+                    if (instr.Sources.Any(s => ReferenceEquals(s, idxLocal)))
+                        return false;
+                    if (instr.Operands.Any(op => op is MemoryOperand mem && (ReferenceEquals(mem.Base, idxLocal) || ReferenceEquals(mem.Index, idxLocal))))
+                        return false;
+                }
+            }
+
+            // Do not mark defInstr as boilerplate if origOperand is overwritten before switchInstr.
+            _boilerplateInstructionIndices.Add(defInstr.Index);
+            originalExpr = FormatOperand(origOperand);
+            caseOffset = table.CaseOffset;
+            return true;
+        }
+
+        private static bool TryGetSignedIntConstant(object operand, out int value)
+        {
+            switch (operand)
+            {
+                case int i:
+                    value = i;
+                    return true;
+                case uint ui:
+                    value = unchecked((int)ui);
+                    return true;
+                case long l when l is >= int.MinValue and <= int.MaxValue:
+                    value = (int)l;
+                    return true;
+                case ulong ul when ul <= uint.MaxValue:
+                    value = unchecked((int)(uint)ul);
+                    return true;
+                default:
+                    value = 0;
+                    return false;
+            }
+        }
+
+        private void GenerateSwitchBlock(
+            IndentedTextWriter writer,
+            Block switchBlock,
+            Instruction switchInstr,
+            SwitchJumpTable table,
+            Block? foldedDefaultBlock,
+            HashSet<Block> visitedBlocks,
+            ref int indentLevel,
+            Block? stopBlock,
+            string? unwrappedSwitchExpr,
+            int unwrappedCaseOffset)
+        {
+            var switchExpr = unwrappedSwitchExpr ?? FormatOperand(switchInstr.Operands[0]);
+            var mergeBlock = FindSwitchMergeBlock(switchBlock, table, foldedDefaultBlock);
+
+            var caseGroups = new List<(Block Target, List<int> Values)>();
+            var groupByTarget = new Dictionary<Block, List<int>>();
+
+            for (var k = 0; k < table.Targets.Count; k++)
+            {
+                if (table.Targets[k] is not Block targetBlock)
+                    continue;
+
+                if (!groupByTarget.TryGetValue(targetBlock, out var values))
+                {
+                    values = [];
+                    groupByTarget[targetBlock] = values;
+                    caseGroups.Add((targetBlock, values));
+                }
+
+                values.Add(k + unwrappedCaseOffset);
+            }
+
+            writer.Write(GetIndent(indentLevel));
+            writer.WriteLine($"switch ({switchExpr})");
+            writer.Write(GetIndent(indentLevel));
+            writer.WriteLine("{");
+            indentLevel++;
+
+            var caseStopBlock = mergeBlock ?? stopBlock;
+
+            foreach (var (targetBlock, values) in caseGroups)
+            {
+                if (foldedDefaultBlock != null && ReferenceEquals(targetBlock, foldedDefaultBlock))
+                    continue;
+
+                foreach (var val in values)
+                {
+                    writer.Write(GetIndent(indentLevel));
+                    writer.WriteLine($"case {val}:");
+                }
+
+                indentLevel++;
+                EmitSwitchCaseBody(writer, targetBlock, visitedBlocks, ref indentLevel, caseStopBlock, mergeBlock);
+                indentLevel--;
+            }
+
+            if (foldedDefaultBlock != null)
+            {
+                if (groupByTarget.TryGetValue(foldedDefaultBlock, out var defaultAliasValues))
+                {
+                    foreach (var val in defaultAliasValues)
+                    {
+                        writer.Write(GetIndent(indentLevel));
+                        writer.WriteLine($"case {val}:");
+                    }
+                }
+
+                writer.Write(GetIndent(indentLevel));
+                writer.WriteLine("default:");
+
+                indentLevel++;
+                EmitSwitchCaseBody(writer, foldedDefaultBlock, visitedBlocks, ref indentLevel, caseStopBlock, mergeBlock);
+                indentLevel--;
+            }
+
+            indentLevel--;
+            writer.Write(GetIndent(indentLevel));
+            writer.WriteLine("}");
+
+            if (mergeBlock != null && mergeBlock != stopBlock && !visitedBlocks.Contains(mergeBlock) && mergeBlock != _method.ControlFlowGraph!.ExitBlock)
+                GenerateBlock(writer, mergeBlock, visitedBlocks, ref indentLevel, stopBlock);
+        }
+
+        private void EmitSwitchCaseBody(
+            IndentedTextWriter writer,
+            Block targetBlock,
+            HashSet<Block> visitedBlocks,
+            ref int indentLevel,
+            Block? caseStopBlock,
+            Block? mergeBlock)
+        {
+            if (targetBlock == _method.ControlFlowGraph!.ExitBlock || ReferenceEquals(targetBlock, mergeBlock))
+            {
+                writer.Write(GetIndent(indentLevel));
+                writer.WriteLine("break;");
+                return;
+            }
+
+            if (visitedBlocks.Contains(targetBlock))
+            {
+                if (TryFindPureReturnInstruction(targetBlock, out var retInstr))
+                {
+                    WriteReturn(writer, retInstr, GetIndent(indentLevel));
+                    return;
+                }
+
+                if (IsAcyclicReturningSubgraph(targetBlock, caseStopBlock))
+                {
+                    var isolatedVisited = new HashSet<Block>();
+                    GenerateBlock(writer, targetBlock, isolatedVisited, ref indentLevel, caseStopBlock);
+                    return;
+                }
+
+                writer.Write(GetIndent(indentLevel));
+                writer.WriteLine($"// shared Block_{targetBlock.ID}");
+                writer.Write(GetIndent(indentLevel));
+                writer.WriteLine("break;");
+                return;
+            }
+
+            // If targetBlock is a pure-return epilogue block (e.g. shared across cases and default),
+            // emit its return without locking out other paths that also end in that epilogue.
+            if (TryFindPureReturnInstruction(targetBlock, out var directRetInstr))
+            {
+                WriteReturn(writer, directRetInstr, GetIndent(indentLevel));
+                return;
+            }
+
+            // If targetBlock is strictly downstream of mergeBlock and always returns (e.g. a shared
+            // coroutine yield/return epilogue), emit it using an isolated visited set so post-switch
+            // merge execution can still reach it.
+            if (mergeBlock != null && IsReachable(mergeBlock, targetBlock, _method.ControlFlowGraph.ExitBlock) && IsAcyclicReturningSubgraph(targetBlock, caseStopBlock))
+            {
+                var isolatedVisited = new HashSet<Block>();
+                GenerateBlock(writer, targetBlock, isolatedVisited, ref indentLevel, caseStopBlock);
+                return;
+            }
+
+            GenerateBlock(writer, targetBlock, visitedBlocks, ref indentLevel, caseStopBlock);
+
+            if (!BlockAlwaysReturns(targetBlock, caseStopBlock))
+            {
+                writer.Write(GetIndent(indentLevel));
+                writer.WriteLine("break;");
+            }
+        }
+
+        private Block? FindSwitchMergeBlock(Block switchBlock, SwitchJumpTable table, Block? foldedDefaultBlock)
+        {
+            var cfg = _method.ControlFlowGraph!;
+            var caseEntries = new HashSet<Block>();
+            foreach (var t in table.Targets)
+            {
+                if (t is Block b)
+                    caseEntries.Add(b);
+            }
+
+            if (foldedDefaultBlock != null)
+                caseEntries.Add(foldedDefaultBlock);
+
+            var reachCount = new Dictionary<Block, int>();
+            var minDistance = new Dictionary<Block, int>();
+
+            foreach (var entry in caseEntries)
+            {
+                if (foldedDefaultBlock != null && ReferenceEquals(entry, foldedDefaultBlock))
+                    continue;
+
+                var seen = new HashSet<Block>();
+                var q = new Queue<(Block Block, int Dist)>();
+                q.Enqueue((entry, 0));
+                seen.Add(entry);
+
+                while (q.Count > 0)
+                {
+                    var (cur, dist) = q.Dequeue();
+                    if (cur == cfg.ExitBlock)
+                        continue;
+
+                    if (!ReferenceEquals(cur, entry) && !ReferenceEquals(cur, switchBlock) && !caseEntries.Contains(cur) && !IsThrowOrInterruptBlock(cur))
+                    {
+                        reachCount[cur] = reachCount.TryGetValue(cur, out var c) ? c + 1 : 1;
+                        if (!minDistance.TryGetValue(cur, out var prevDist) || dist < prevDist)
+                            minDistance[cur] = dist;
+                    }
+
+                    foreach (var succ in cur.Successors)
+                    {
+                        if (succ != cfg.ExitBlock && seen.Add(succ))
+                            q.Enqueue((succ, dist + 1));
+                    }
+                }
+            }
+
+            var candidates = reachCount
+                .Where(kv => kv.Value >= 2)
+                .Select(kv => kv.Key)
+                .ToList();
+
+            if (candidates.Count == 0)
+            {
+                if (_dominatorInfo != null
+                    && _dominatorInfo.ImmediatePostDominators.TryGetValue(switchBlock, out var ipdom)
+                    && ipdom != null
+                    && ipdom != cfg.ExitBlock
+                    && !caseEntries.Contains(ipdom))
+                {
+                    return ipdom;
+                }
+                return null;
+            }
+
+            // Prioritize maximum case reachability first, then pick the earliest convergence
+            // block (not reachable from another candidate with the same reach count).
+            var maxReach = candidates.Max(b => reachCount[b]);
+            var topCandidates = candidates.Where(b => reachCount[b] == maxReach).ToList();
+            var topSet = new HashSet<Block>(topCandidates);
+            var earliestCandidates = topCandidates
+                .Where(c => !IsReachableFromAnyOtherCandidate(c, topSet, cfg.ExitBlock))
+                .ToList();
+
+            var pool = earliestCandidates.Count > 0 ? earliestCandidates : topCandidates;
+
+            // Avoid merging onto a trivial return block when a richer convergence block exists.
+            var nonReturnPool = pool.Where(b => !TryFindPureReturnInstruction(b, out _)).ToList();
+            if (nonReturnPool.Count > 0)
+                pool = nonReturnPool;
+
+            return pool
+                .OrderBy(b => minDistance.GetValueOrDefault(b, int.MaxValue))
+                .FirstOrDefault();
+        }
+
+        private static bool IsReachable(Block from, Block target, Block exitBlock)
+        {
+            if (ReferenceEquals(from, target))
+                return true;
+
+            var visited = new HashSet<Block> { from };
+            var q = new Queue<Block>();
+            q.Enqueue(from);
+            while (q.Count > 0)
+            {
+                var cur = q.Dequeue();
+                foreach (var succ in cur.Successors)
+                {
+                    if (ReferenceEquals(succ, target))
+                        return true;
+                    if (succ != exitBlock && visited.Add(succ))
+                        q.Enqueue(succ);
+                }
+            }
+            return false;
+        }
+
+        private static bool IsReachableFromAnyOtherCandidate(Block target, HashSet<Block> candidates, Block exitBlock)
+        {
+            foreach (var other in candidates)
+            {
+                if (ReferenceEquals(other, target))
+                    continue;
+
+                var visited = new HashSet<Block> { other };
+                var q = new Queue<Block>();
+                q.Enqueue(other);
+                while (q.Count > 0)
+                {
+                    var cur = q.Dequeue();
+                    foreach (var succ in cur.Successors)
+                    {
+                        if (ReferenceEquals(succ, target))
+                            return true;
+                        if (succ != exitBlock && visited.Add(succ))
+                            q.Enqueue(succ);
+                    }
+                }
+            }
+            return false;
+        }
+
+        private bool TryFindPureReturnInstruction(Block block, out Instruction returnInstr)
+        {
+            returnInstr = null!;
+            var cur = block;
+            for (var hops = 0; hops < 4; hops++)
+            {
+                Instruction? meaningful = null;
+                foreach (var instr in cur.Instructions)
+                {
+                    if (instr.OpCode == OpCode.Nop || _boilerplateInstructionIndices.Contains(instr.Index))
+                        continue;
+
+                    if (meaningful != null)
+                        return false;
+
+                    meaningful = instr;
+                }
+
+                if (meaningful == null)
+                {
+                    if (cur.Successors.Count == 1 && cur.Successors[0] != _method.ControlFlowGraph!.ExitBlock)
+                    {
+                        cur = cur.Successors[0];
+                        continue;
+                    }
+                    return false;
+                }
+
+                if (meaningful.OpCode == OpCode.Return)
+                {
+                    returnInstr = meaningful;
+                    return true;
+                }
+
+                if (meaningful.OpCode == OpCode.Jump && cur.Successors.Count == 1 && cur.Successors[0] != _method.ControlFlowGraph!.ExitBlock)
+                {
+                    cur = cur.Successors[0];
+                    continue;
+                }
+
+                return false;
+            }
+
+            return false;
+        }
+
+        private bool IsThrowOrInterruptBlock(Block block)
+        {
+            if (block.Instructions.Count == 0)
+                return false;
+
+            var hasMeaningful = false;
+            foreach (var instr in block.Instructions)
+            {
+                if (instr.OpCode == OpCode.Interrupt)
+                    return true;
+                if (instr.OpCode == OpCode.Nop || _boilerplateInstructionIndices.Contains(instr.Index))
+                    continue;
+                if (instr.OpCode is OpCode.Call or OpCode.CallVoid && instr.Operands.Count > 0)
+                {
+                    if (instr.Operands[0] is ulong addr && IsInfrastructureAddress(addr))
+                    {
+                        hasMeaningful = true;
+                        continue;
+                    }
+                    if (instr.Operands[0] is string s && s is "__throw__" or "__rethrow__")
+                        return true;
+                }
+                return false;
+            }
+
+            return hasMeaningful && block.Successors.Count <= 1 && (block.Successors.Count == 0 || block.Successors[0] == _method.ControlFlowGraph!.ExitBlock || block.Successors[0].Instructions.Any(i => i.OpCode == OpCode.Interrupt));
+        }
+
+        private bool IsAcyclicReturningSubgraph(Block startBlock, Block? stopBlock)
+        {
+            var exitBlock = _method.ControlFlowGraph!.ExitBlock;
+            var visiting = new HashSet<Block>();
+            var memo = new Dictionary<Block, bool>();
+
+            bool Check(Block cur)
+            {
+                if (memo.TryGetValue(cur, out var cached))
+                    return cached;
+                if (ReferenceEquals(cur, stopBlock) || ReferenceEquals(cur, exitBlock))
+                    return false;
+                if (IsThrowOrInterruptBlock(cur))
+                    return false;
+                if (!visiting.Add(cur))
+                    return false;
+
+                var last = cur.Instructions.LastOrDefault();
+                bool result;
+                if (last?.OpCode == OpCode.Return)
+                {
+                    result = true;
+                }
+                else if (cur.Successors.Count == 0)
+                {
+                    result = false;
+                }
+                else
+                {
+                    result = cur.Successors.All(s => s != exitBlock && Check(s));
+                }
+
+                visiting.Remove(cur);
+                memo[cur] = result;
+                return result;
+            }
+
+            return Check(startBlock);
+        }
+
+        private bool BlockAlwaysReturns(Block startBlock, Block? stopBlock) => IsAcyclicReturningSubgraph(startBlock, stopBlock);
 
         private bool IsBlockEffectivelyEmpty(Block block)
         {

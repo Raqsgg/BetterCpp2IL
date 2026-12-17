@@ -95,6 +95,7 @@ public static class IlGenerator
         Dictionary<Instruction, List<CilInstruction>> instructionMap = [];
         Dictionary<Block, CilInstruction> blockEntryMap = [];
         List<(CilInstruction BranchInstruction, Block TargetBlock)> pendingBlockBranchFixups = [];
+        List<(CilInstruction SwitchInstruction, List<object> TargetBlocks)> pendingSwitchFixups = [];
 
         foreach (var block in context.ControlFlowGraph!.Blocks)
         {
@@ -106,7 +107,7 @@ public static class IlGenerator
 
             foreach (var instruction in block.Instructions)
             {
-                var generated = GenerateInstructions(instruction, context, definition, locals, writeLine, stringCtor);
+                var generated = GenerateInstructions(instruction, context, definition, locals, writeLine, stringCtor, pendingBlockBranchFixups, pendingSwitchFixups);
                 instructionMap.Add(instruction, generated);
 
                 if (!blockEntryMap.ContainsKey(block) && generated.Count > 0)
@@ -180,6 +181,22 @@ public static class IlGenerator
             branchInstruction.Operand = new CilInstructionLabel(target);
         }
 
+        foreach (var (switchInstruction, targetBlocks) in pendingSwitchFixups)
+        {
+            var labels = (IList<ICilLabel>)switchInstruction.Operand!;
+            for (var k = 0; k < targetBlocks.Count; k++)
+            {
+                if (targetBlocks[k] is Block targetBlock)
+                {
+                    var target = ResolveBlockEntryInstruction(targetBlock, blockEntryMap);
+                    if (target != null)
+                        labels[k] = new CilInstructionLabel(target);
+                    else
+                        context.AddWarning($"Unable to resolve switch target block {k}: {targetBlock}");
+                }
+            }
+        }
+
         // Add analysis warnings
         var instructions = body.Instructions;
         foreach (var warning in context.AnalysisWarnings)
@@ -223,7 +240,9 @@ public static class IlGenerator
     }
 
     private static List<CilInstruction> GenerateInstructions(Instruction instruction, MethodAnalysisContext context,
-        MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals, MemberReference writeLine, MemberReference stringCtor)
+        MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals, MemberReference writeLine, MemberReference stringCtor,
+        List<(CilInstruction BranchInstruction, Block TargetBlock)> pendingBlockBranchFixups,
+        List<(CilInstruction SwitchInstruction, List<object> TargetBlocks)> pendingSwitchFixups)
     {
         var body = method.CilMethodBody!;
         var instructions = body.Instructions;
@@ -376,6 +395,26 @@ public static class IlGenerator
                 break;
 
             case OpCode.IndirectJump:
+                if (instruction.Operands.Count >= 2 && instruction.Operands[1] is SwitchJumpTable switchTable && switchTable.Targets.Count > 0)
+                {
+                    LoadOperand(instruction.Operands[0], method, locals, writeLine, stringCtor);
+                    var labels = new ICilLabel[switchTable.Targets.Count];
+                    for (var k = 0; k < labels.Length; k++)
+                        labels[k] = new CilInstructionLabel();
+
+                    var switchInstr = new CilInstruction(CilOpCodes.Switch, labels);
+                    instructions.Add(switchInstr);
+                    pendingSwitchFixups.Add((switchInstr, switchTable.Targets));
+
+                    if (switchTable.DefaultTarget is Block defBlock)
+                    {
+                        var fallbackBr = new CilInstruction(CilOpCodes.Br, new CilInstructionLabel());
+                        instructions.Add(fallbackBr);
+                        pendingBlockBranchFixups.Add((fallbackBr, defBlock));
+                    }
+                    break;
+                }
+
                 instructions.Add(CilOpCodes.Ldstr, $"Indirect jump: {instruction} (should have been resolved before IL gen)");
                 instructions.Add(CilOpCodes.Call, importer.ImportMethod(writeLine));
                 break;

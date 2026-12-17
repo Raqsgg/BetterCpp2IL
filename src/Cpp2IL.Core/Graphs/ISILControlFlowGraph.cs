@@ -142,6 +142,14 @@ public class ISILControlFlowGraph
                 {
                     if (operand is Instruction target)
                         usedAsTarget.Add(target);
+                    else if (operand is SwitchJumpTable switchTable)
+                    {
+                        foreach (var stTarget in switchTable.Targets)
+                            if (stTarget is Instruction targetInstr)
+                                usedAsTarget.Add(targetInstr);
+                        if (switchTable.DefaultTarget is Instruction defInstr)
+                            usedAsTarget.Add(defInstr);
+                    }
                 }
             }
         }
@@ -175,6 +183,16 @@ public class ISILControlFlowGraph
                 {
                     if (instr.Operands[i] is Instruction target && instructionReplacement.TryGetValue(target, out var newTarget))
                         instr.Operands[i] = newTarget;
+                    else if (instr.Operands[i] is SwitchJumpTable switchTable)
+                    {
+                        for (var k = 0; k < switchTable.Targets.Count; k++)
+                        {
+                            if (switchTable.Targets[k] is Instruction stTarget && instructionReplacement.TryGetValue(stTarget, out var newStTarget))
+                                switchTable.Targets[k] = newStTarget;
+                        }
+                        if (switchTable.DefaultTarget is Instruction defTarget && instructionReplacement.TryGetValue(defTarget, out var newDefTarget))
+                            switchTable.DefaultTarget = newDefTarget;
+                    }
                 }
             }
         }
@@ -224,7 +242,36 @@ public class ISILControlFlowGraph
         }
 
         foreach (var block in toRemove)
+        {
+            if (block.Successors.Count == 1)
+                RedirectBlockReferences(block, block.Successors[0]);
             Blocks.Remove(block);
+        }
+    }
+
+    private void RedirectBlockReferences(Block oldBlock, Block newBlock)
+    {
+        foreach (var b in Blocks)
+        {
+            foreach (var instr in b.Instructions)
+            {
+                for (var i = 0; i < instr.Operands.Count; i++)
+                {
+                    if (ReferenceEquals(instr.Operands[i], oldBlock))
+                        instr.Operands[i] = newBlock;
+                    else if (instr.Operands[i] is SwitchJumpTable switchTable)
+                    {
+                        for (var k = 0; k < switchTable.Targets.Count; k++)
+                        {
+                            if (ReferenceEquals(switchTable.Targets[k], oldBlock))
+                                switchTable.Targets[k] = newBlock;
+                        }
+                        if (ReferenceEquals(switchTable.DefaultTarget, oldBlock))
+                            switchTable.DefaultTarget = newBlock;
+                    }
+                }
+            }
+        }
     }
 
     public void BuildUseDefLists()
@@ -342,6 +389,19 @@ public class ISILControlFlowGraph
 
                     break;
 
+                case OpCode.IndirectJump:
+                    currentBlock.AddInstruction(instructions[i]);
+                    currentBlock.Dirty = true;
+                    currentBlock.CalculateBlockType();
+
+                    if (!isLast)
+                    {
+                        newBlock = new Block() { ID = idCounter++ };
+                        AddBlock(newBlock);
+                        currentBlock = newBlock;
+                    }
+                    break;
+
                 case OpCode.Call:
                 case OpCode.CallVoid:
                 case OpCode.Return:
@@ -393,6 +453,20 @@ public class ISILControlFlowGraph
         // Change branch targets to blocks
         foreach (var instruction in Blocks.SelectMany(block => block.Instructions))
         {
+            if (instruction.OpCode == OpCode.IndirectJump
+                && instruction.Operands.Count >= 2
+                && instruction.Operands[1] is SwitchJumpTable switchTable)
+            {
+                for (var k = 0; k < switchTable.Targets.Count; k++)
+                {
+                    if (switchTable.Targets[k] is Instruction stTarget)
+                        switchTable.Targets[k] = FindBlockByInstruction(stTarget)!;
+                }
+                if (switchTable.DefaultTarget is Instruction defTarget)
+                    switchTable.DefaultTarget = FindBlockByInstruction(defTarget);
+                continue;
+            }
+
             if (instruction.Operands.Count > 0 && instruction.Operands[0] is Instruction target)
                 instruction.Operands[0] = FindBlockByInstruction(target)!;
         }
@@ -407,6 +481,32 @@ public class ISILControlFlowGraph
             return;
 
         var jump = block.Instructions[^1];
+
+        if (jump.OpCode == OpCode.IndirectJump
+            && jump.Operands.Count >= 2
+            && jump.Operands[1] is SwitchJumpTable switchTable)
+        {
+            for (var k = 0; k < switchTable.Targets.Count; k++)
+            {
+                if (switchTable.Targets[k] is not Instruction targetInstr)
+                    continue;
+
+                var dest = FindBlockByInstruction(targetInstr);
+                if (dest == null)
+                    continue;
+
+                var idx = dest.Instructions.FindIndex(instruction => instruction == targetInstr);
+                if (idx < 0)
+                    continue;
+
+                var targetBlock = SplitAndCreate(dest, idx);
+                if (!block.Successors.Contains(targetBlock))
+                    AddDirectedEdge(block, targetBlock);
+            }
+
+            block.Dirty = false;
+            return;
+        }
 
         var targetInstruction = jump.Operands.Count > 0 ? jump.Operands[0] as Instruction : null;
         if (targetInstruction == null)

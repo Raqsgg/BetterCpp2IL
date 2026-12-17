@@ -87,6 +87,8 @@ public class Instruction(int index, OpCode opcode, params object[] operands)
                 or OpCode.Newobj
                 => [Operands[1]],
 
+            OpCode.IndirectJump when Operands.Count > 0 => [Operands[0]],
+
             OpCode.Add or OpCode.Subtract or OpCode.Multiply
                 or OpCode.Divide or OpCode.ShiftLeft or OpCode.ShiftRight
                 or OpCode.And or OpCode.Or or OpCode.Xor

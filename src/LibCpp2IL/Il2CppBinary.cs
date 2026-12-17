@@ -53,6 +53,8 @@ public abstract class Il2CppBinary(Stream input) : ClassReadingBinaryReader(inpu
 
     public abstract long RawLength { get; }
 
+    public virtual ulong ImageBase => 0;
+
     public int PointerSizeBytes => is32Bit ? 4 : 8;
 
     public int NumTypes => _types.Length;

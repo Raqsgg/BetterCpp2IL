@@ -71,7 +71,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider
 
     public List<string> AnalysisWarnings = [];
 
-    private const int MaxMethodSizeBytes = 18000; // 18KB
+    public static int MaxMethodSizeBytes { get; set; } = 131072; // 128KB
 
     public List<ParameterAnalysisContext> Parameters = [];
 

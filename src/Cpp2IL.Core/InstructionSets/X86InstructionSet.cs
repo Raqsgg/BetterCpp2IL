@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Cpp2IL.Core.Analysis;
 using Cpp2IL.Core.Api;
 using Cpp2IL.Core.Extensions;
 using Cpp2IL.Core.Il2CppApiFunctions;
@@ -39,22 +40,71 @@ public class X86InstructionSet : Cpp2IlInstructionSet
     {
         lock (Formatter)
         {
-            var insns = X86Utils.Iterate(context);
+            var decoded = X86JumpTableResolver.DecodeMethod(context);
 
-            return string.Join("\n", insns.Select(FormatInstructionInternal));
+            return string.Join("\n", decoded.Instructions.Select(FormatInstructionInternal));
         }
     }
 
     public override List<ISIL.Instruction> GetIsilFromMethod(MethodAnalysisContext context)
     {
+        var decoded = X86JumpTableResolver.DecodeMethod(context);
         var instructions = new List<ISIL.Instruction>();
         var addresses = new List<ulong>();
+        var firstIndexByIp = new Dictionary<ulong, int>();
 
-        foreach (var instruction in X86Utils.Iterate(context))
+        foreach (var instruction in decoded.Instructions)
+        {
+            if (decoded.JumpTablesByLookupIp.TryGetValue(instruction.IP, out var lookupJt))
+            {
+                var idx = instructions.Count;
+                addresses.Add(instruction.IP);
+                firstIndexByIp.TryAdd(instruction.IP, idx);
+                instructions.Add(new ISIL.Instruction(
+                    idx,
+                    ISIL.OpCode.Move,
+                    new ISIL.Register(null, "SWITCH_IDX"),
+                    new ISIL.Register(null, X86Utils.GetRegisterName(lookupJt.IndexRegister))));
+            }
+
+            if (decoded.JumpTablesByJumpIp.TryGetValue(instruction.IP, out var jumpJt))
+            {
+                var switchTable = new ISIL.SwitchJumpTable
+                {
+                    TableAddress = jumpJt.TableAddress,
+                    CaseOffset = jumpJt.CaseOffset,
+                    DefaultTargetAddress = jumpJt.DefaultTargetAddress,
+                };
+                switchTable.TargetAddresses.AddRange(jumpJt.TargetAddresses);
+
+                var idx = instructions.Count;
+                addresses.Add(instruction.IP);
+                firstIndexByIp.TryAdd(instruction.IP, idx);
+                instructions.Add(new ISIL.Instruction(
+                    idx,
+                    ISIL.OpCode.IndirectJump,
+                    new ISIL.Register(null, "SWITCH_IDX"),
+                    switchTable));
+                continue;
+            }
+
+            if (decoded.SkippedArithmeticIps.Contains(instruction.IP))
+            {
+                var idx = instructions.Count;
+                addresses.Add(instruction.IP);
+                firstIndexByIp.TryAdd(instruction.IP, idx);
+                instructions.Add(new ISIL.Instruction(idx, ISIL.OpCode.Nop));
+                continue;
+            }
+
+            var beforeCount = instructions.Count;
             ConvertInstructionStatement(instruction, instructions, addresses, context);
+            for (var k = beforeCount; k < instructions.Count; k++)
+                firstIndexByIp.TryAdd(addresses[k], k);
+        }
 
         // Add return if the function doesn't end with one already
-        if (instructions.Count > 0 && instructions[^1].OpCode != ISIL.OpCode.Return)
+        if (instructions.Count > 0 && instructions[^1].OpCode is not (ISIL.OpCode.Return or ISIL.OpCode.IndirectJump))
         {
             var index = instructions[^1].Index + 1;
 
@@ -71,22 +121,46 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         {
             var instruction = instructions[i];
 
+            if (instruction.OpCode == ISIL.OpCode.IndirectJump
+                && instruction.Operands.Count >= 2
+                && instruction.Operands[1] is ISIL.SwitchJumpTable switchTable)
+            {
+                var allResolved = true;
+                foreach (var targetAddr in switchTable.TargetAddresses)
+                {
+                    if (!firstIndexByIp.TryGetValue(targetAddr, out var targetIdx))
+                    {
+                        instruction.OpCode = ISIL.OpCode.Invalid;
+                        instruction.Operands = [$"Switch target not found in method: 0x{targetAddr:X4}"];
+                        allResolved = false;
+                        break;
+                    }
+
+                    switchTable.Targets.Add(instructions[targetIdx]);
+                }
+
+                if (allResolved
+                    && switchTable.DefaultTargetAddress is ulong defAddr
+                    && firstIndexByIp.TryGetValue(defAddr, out var defIdx))
+                {
+                    switchTable.DefaultTarget = instructions[defIdx];
+                }
+
+                continue;
+            }
+
             if (instruction.OpCode != ISIL.OpCode.Jump && instruction.OpCode != ISIL.OpCode.ConditionalJump)
                 continue;
 
             var targetAddress = (ulong)instruction.Operands[0];
-            var targetIndex = addresses.FindIndex(addr => addr == targetAddress);
-
-            if (targetIndex == -1)
+            if (!firstIndexByIp.TryGetValue(targetAddress, out var targetIndex))
             {
                 instruction.OpCode = ISIL.OpCode.Invalid;
                 instruction.Operands = [$"Jump target not found in method: 0x{targetAddress:X4}"];
                 continue;
             }
 
-            var targetInstruction = instructions[targetIndex];
-
-            instruction.Operands[0] = targetInstruction;
+            instruction.Operands[0] = instructions[targetIndex];
         }
 
         return instructions;
@@ -631,8 +705,8 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 {
                     var jumpTarget = instruction.NearBranchTarget;
 
-                    var methodEnd = instruction.IP + (ulong)context.RawBytes.Length;
                     var methodStart = context.UnderlyingPointer;
+                    var methodEnd = methodStart + (ulong)context.RawBytes.Length;
 
                     if (jumpTarget < methodStart || jumpTarget > methodEnd)
                     {

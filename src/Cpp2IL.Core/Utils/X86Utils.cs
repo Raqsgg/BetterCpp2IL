@@ -107,46 +107,8 @@ public static class X86Utils
         while (rawBinary[lastPos] == 0xCC && lastPos > rawAddr)
             lastPos--;
 
-        var span = rawBinary.Slice((int)rawAddr, (int)(lastPos - rawAddr + 1));
-
-        if (TryFindJumpTableStart(span, ptr, virtStartNextFunc, out var startIndex, out var jumpTableElements))
-        {
-            // TODO: Figure out what to do with jumpTableElements, how do we handle returning it from this function?
-            // we might need to return the address it was found at in TryFindJumpTableStart function too
-            // Should clean up the way we handle the bytes array too
-            /*
-            foreach (var element in jumpTableElements)
-                //Logger.InfoNewline($"Jump table element: 0x{element:x8}.");
-            */
-            return new BinarySlice(binary, (int)rawAddr, startIndex);
-        }
-
-        return new BinarySlice(binary, (int)rawAddr, span.Length);
-    }
-
-    private static bool TryFindJumpTableStart(ReadOnlySpan<byte> methodBytes, ulong methodPtr, ulong nextMethodPtr, out int startIndex, out List<ulong> jumpTableElements)
-    {
-        bool foundTable = false;
-        startIndex = 0;
-        jumpTableElements = [];
-        for (int i = (int)(methodPtr % 4); i < methodBytes.Length; i += 4)
-        {
-            var result = (ulong)methodBytes.ReadUInt(i);
-            var possibleJumpAddress = result + 0x180000000; // image base
-            if (possibleJumpAddress > methodPtr && possibleJumpAddress < nextMethodPtr)
-            {
-                // Sound the alarms, we've more than likely ran into a jump table  
-                if (!foundTable)
-                {
-                    startIndex = i;
-                    foundTable = true;
-                }
-
-                jumpTableElements.Add(result);
-            }
-        }
-
-        return foundTable;
+        var sliceLength = (int)(lastPos - rawAddr + 1);
+        return new BinarySlice(binary, (int)rawAddr, sliceLength);
     }
 
     public static InstructionList GetMethodBodyAtVirtAddressNew(ulong addr, bool peek, Il2CppBinary binary) => GetMethodBodyAtVirtAddressNew(addr, peek, binary, out _);
