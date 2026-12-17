@@ -151,4 +151,23 @@ public class FlagConditionRecoveryTests
 
         Assert.That(def.OpCode, Is.EqualTo(OpCode.Move));
     }
+
+    [Test]
+    public void RecoversEqualityFromNegatedConstantAddition()
+    {
+        // add a, -1 ; je  ->  ZF = (a + -1) == 0 ; if ZF  =>  a == 1
+        var t1 = Flag("TEMP1");
+        var zf = Flag("ZF");
+
+        var def = RecoverAndGetConditionDef(new List<Instruction>
+        {
+            new(0, OpCode.Add, t1, A, -1),
+            new(1, OpCode.CheckEqual, zf, t1, 0),
+            new(2, OpCode.ConditionalJump, 0, zf),
+        }, zf);
+
+        Assert.That(def.OpCode, Is.EqualTo(OpCode.CheckEqual));
+        Assert.That(def.Operands[1], Is.EqualTo(A));
+        Assert.That(def.Operands[2], Is.EqualTo(1));
+    }
 }

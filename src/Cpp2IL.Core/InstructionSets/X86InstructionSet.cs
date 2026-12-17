@@ -382,10 +382,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
 
                 var left = ConvertOperand(instruction, 0);
                 var right = ConvertOperand(instruction, 1);
-                if (isSubtract)
-                    Add(instruction.IP, ISIL.OpCode.Subtract, left, left, right);
-                else
-                    Add(instruction.IP, ISIL.OpCode.Add, left, left, right);
+                AddArithmeticWithFlags(instruction.IP, isSubtract, left, right, updateCarry: true);
 
                 break;
             case Mnemonic.Addss:
@@ -422,10 +419,10 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 }
             // The following pair of instructions does not update the Carry Flag (CF):
             case Mnemonic.Dec:
-                Add(instruction.IP, ISIL.OpCode.Subtract, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), 1);
+                AddArithmeticWithFlags(instruction.IP, isSubtract: true, ConvertOperand(instruction, 0), 1, updateCarry: false);
                 break;
             case Mnemonic.Inc:
-                Add(instruction.IP, ISIL.OpCode.Add, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), 1);
+                AddArithmeticWithFlags(instruction.IP, isSubtract: false, ConvertOperand(instruction, 0), 1, updateCarry: false);
                 break;
 
             case Mnemonic.Shufps: // Packed Interleave Shuffle of Quadruplets of Single Precision Floating-Point Values
@@ -879,6 +876,50 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             Add(ip, ISIL.OpCode.Xor, temp2, temp, 0); // temp2 = temp ^ 0
             Add(ip, ISIL.OpCode.And, temp5, temp2, 1); // temp5 = temp2 & 1
             Add(ip, ISIL.OpCode.CheckEqual, new ISIL.Register(null, "PF"), temp5, 0); // PF = temp5 == 0
+        }
+
+        void AddArithmeticWithFlags(ulong ip, bool isSubtract, object left, object right, bool updateCarry)
+        {
+            var origLeft = left;
+            if (left is ISIL.MemoryOperand or ISIL.StackOffset)
+            {
+                origLeft = new ISIL.Register(null, "TEMP0");
+                Add(ip, ISIL.OpCode.Move, origLeft, left);
+            }
+
+            var temp1 = new ISIL.Register(null, "TEMP1");
+            var temp2 = new ISIL.Register(null, "TEMP2");
+            var temp3 = new ISIL.Register(null, "TEMP3");
+            var temp4 = new ISIL.Register(null, "TEMP4");
+            var temp5 = new ISIL.Register(null, "TEMP5");
+
+            if (isSubtract)
+            {
+                if (updateCarry)
+                    Add(ip, ISIL.OpCode.CheckLess, new ISIL.Register(null, "CF"), origLeft, right);
+                Add(ip, ISIL.OpCode.Subtract, temp1, origLeft, right);
+                Add(ip, ISIL.OpCode.Xor, temp2, origLeft, right);
+                Add(ip, ISIL.OpCode.Xor, temp3, origLeft, temp1);
+                Add(ip, ISIL.OpCode.And, temp4, temp2, temp3);
+                Add(ip, ISIL.OpCode.CheckLess, new ISIL.Register(null, "OF"), temp4, 0);
+            }
+            else
+            {
+                Add(ip, ISIL.OpCode.Add, temp1, origLeft, right);
+                if (updateCarry)
+                    Add(ip, ISIL.OpCode.CheckLess, new ISIL.Register(null, "CF"), temp1, origLeft);
+                Add(ip, ISIL.OpCode.Xor, temp2, origLeft, right);
+                Add(ip, ISIL.OpCode.Not, temp3, temp2);
+                Add(ip, ISIL.OpCode.Xor, temp4, origLeft, temp1);
+                Add(ip, ISIL.OpCode.And, temp5, temp3, temp4);
+                Add(ip, ISIL.OpCode.CheckLess, new ISIL.Register(null, "OF"), temp5, 0);
+            }
+
+            Add(ip, ISIL.OpCode.CheckLess, new ISIL.Register(null, "SF"), temp1, 0);
+            Add(ip, ISIL.OpCode.CheckEqual, new ISIL.Register(null, "ZF"), temp1, 0);
+            Add(ip, ISIL.OpCode.And, temp5, temp1, 1);
+            Add(ip, ISIL.OpCode.CheckEqual, new ISIL.Register(null, "PF"), temp5, 0);
+            Add(ip, ISIL.OpCode.Move, left, temp1);
         }
     }
 

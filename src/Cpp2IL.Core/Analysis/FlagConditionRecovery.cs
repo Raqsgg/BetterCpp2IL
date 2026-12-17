@@ -130,16 +130,54 @@ public static class FlagConditionRecovery
         return IsSubtraction(AsLocal(def.Operands[1]), defOf, out op0, out op1);
     }
 
-    // local := Subtract(a, b)
+    // local := Subtract(a, b) or Add(a, -k)
     private static bool IsSubtraction(LocalVariable? local, Dictionary<LocalVariable, Instruction> defOf, out object? op0, out object? op1)
     {
         op0 = op1 = null;
         var def = Def(local, defOf);
-        if (def is not { OpCode: OpCode.Subtract } || def.Operands.Count < 3)
+        if (def == null || def.Operands.Count < 3)
             return false;
-        op0 = def.Operands[1];
-        op1 = def.Operands[2];
-        return true;
+
+        if (def.OpCode == OpCode.Subtract)
+        {
+            op0 = def.Operands[1];
+            op1 = def.Operands[2];
+            return true;
+        }
+
+        if (def.OpCode == OpCode.Add && TryNegateSmallConstant(def.Operands[2], out var negated))
+        {
+            op0 = def.Operands[1];
+            op1 = negated;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryNegateSmallConstant(object operand, out object? positive)
+    {
+        positive = null;
+        switch (operand)
+        {
+            case int i when i < 0 && i > int.MinValue:
+                positive = -i;
+                return true;
+            case long l when l < 0 && l > long.MinValue:
+                positive = -l;
+                return true;
+            case uint ui when ui >= 0xFFFFFF80u:
+                positive = unchecked((long)-(int)ui);
+                return true;
+            case ulong ul when ul is >= 0xFFFFFF80UL and <= 0xFFFFFFFFUL:
+                positive = unchecked((long)-(int)(uint)ul);
+                return true;
+            case ulong ul64 when (long)ul64 < 0 && (long)ul64 >= -128:
+                positive = -(long)ul64;
+                return true;
+            default:
+                return false;
+        }
     }
 
     // local := CheckEqual(SF, OF) - the signed "not less" test. Operands are taken from the SF side.

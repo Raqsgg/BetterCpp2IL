@@ -32,6 +32,15 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
     /// </summary>
     public static HashSet<string>? TypeFilter { get; set; }
 
+    public static string RenderMethodBodyForTest(MethodAnalysisContext method)
+    {
+        using var sw = new StringWriter();
+        using var tw = new IndentedTextWriter(sw, "\t");
+        var generator = new MethodBodyGenerator(method, _ => { }, _ => { });
+        generator.GenerateFromIsil(tw);
+        return sw.ToString();
+    }
+
     private static int _totalMethods;
     private static int _successfulMethods;
     private static int _failedMethods;
@@ -666,7 +675,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
     /// </summary>
     private static string CleanClosureFieldName(string name, TypeAnalysisContext? declaringType)
     {
-        if (name == "<>4__this") return "this";
+        if (name == "<>4__this") return "_this";
         if (declaringType == null || !IsGeneratedClosureType(declaringType)) return name;
         if (GetHoistedRenameMap(declaringType).TryGetValue(name, out var renamed))
             return renamed;
@@ -813,7 +822,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
             writer.WriteLine();
         }
 
-        private void GenerateFromIsil(IndentedTextWriter writer)
+        internal void GenerateFromIsil(IndentedTextWriter writer)
         {
             _booleanLocals = null;
 
@@ -1565,12 +1574,18 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                         return;
                     }
 
-                    // Post-dominator merge block
+                    // Post-dominator merge block (including triangle-if where ipdom equals one branch)
                     Block? mergeBlock = null;
+                    var ipdomIsTrueTriangle = false;
+                    var ipdomIsFalseTriangle = false;
                     if (_dominatorInfo != null && _dominatorInfo.ImmediatePostDominators.TryGetValue(block, out var ipdom))
                     {
-                        if (ipdom != _method.ControlFlowGraph!.ExitBlock && ipdom != trueBlock && ipdom != falseBlock)
+                        if (ipdom != null && ipdom != _method.ControlFlowGraph!.ExitBlock && !IsThrowOrInterruptBlock(ipdom))
+                        {
                             mergeBlock = ipdom;
+                            ipdomIsTrueTriangle = ReferenceEquals(ipdom, trueBlock);
+                            ipdomIsFalseTriangle = ReferenceEquals(ipdom, falseBlock);
+                        }
                     }
 
                     // Simplification: if true block is effectively empty, negate condition
@@ -1625,6 +1640,49 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                         writer.WriteLine("}");
                         if (!visitedBlocks.Contains(falseBlock))
                             GenerateBlock(writer, falseBlock, visitedBlocks, ref indentLevel, stopBlock);
+                        return;
+                    }
+
+                    // Triangle `if (!cond) { falseBlock }`: trueBlock IS the continuation (mergeBlock).
+                    if (ipdomIsTrueTriangle && mergeBlock != null)
+                    {
+                        if (!falseBlockEmpty && !visitedBlocks.Contains(falseBlock))
+                        {
+                            var negatedCondition = NegateConditionExpression(block);
+                            writer.Write(GetIndent(indentLevel));
+                            writer.WriteLine($"if ({negatedCondition})");
+                            writer.Write(GetIndent(indentLevel));
+                            writer.WriteLine("{");
+                            indentLevel++;
+                            GenerateBlock(writer, falseBlock, visitedBlocks, ref indentLevel, mergeBlock);
+                            indentLevel--;
+                            writer.Write(GetIndent(indentLevel));
+                            writer.WriteLine("}");
+                        }
+
+                        if (mergeBlock != stopBlock && !visitedBlocks.Contains(mergeBlock))
+                            GenerateBlock(writer, mergeBlock, visitedBlocks, ref indentLevel, stopBlock);
+                        return;
+                    }
+
+                    // Triangle `if (cond) { trueBlock }`: falseBlock IS the continuation (mergeBlock).
+                    if (ipdomIsFalseTriangle && mergeBlock != null)
+                    {
+                        if (!trueBlockEmpty && !visitedBlocks.Contains(trueBlock))
+                        {
+                            writer.Write(GetIndent(indentLevel));
+                            writer.WriteLine($"if ({conditionExpr})");
+                            writer.Write(GetIndent(indentLevel));
+                            writer.WriteLine("{");
+                            indentLevel++;
+                            GenerateBlock(writer, trueBlock, visitedBlocks, ref indentLevel, mergeBlock);
+                            indentLevel--;
+                            writer.Write(GetIndent(indentLevel));
+                            writer.WriteLine("}");
+                        }
+
+                        if (mergeBlock != stopBlock && !visitedBlocks.Contains(mergeBlock))
+                            GenerateBlock(writer, mergeBlock, visitedBlocks, ref indentLevel, stopBlock);
                         return;
                     }
 
@@ -1768,7 +1826,19 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
             originalExpr = string.Empty;
             caseOffset = 0;
 
-            if (table.CaseOffset == 0 || switchInstr.Operands.Count == 0 || switchInstr.Operands[0] is not LocalVariable idxLocal)
+            if (table.CaseOffset == 0 || switchInstr.Operands.Count == 0)
+                return false;
+
+            if (switchInstr.Operands[0] is MemoryOperand directMem
+                && directMem.Index == null && directMem.Scale == 0 && directMem.Base != null
+                && unchecked((int)directMem.Addend) == -table.CaseOffset)
+            {
+                originalExpr = FormatOperand(directMem.Base);
+                caseOffset = table.CaseOffset;
+                return true;
+            }
+
+            if (switchInstr.Operands[0] is not LocalVariable idxLocal)
                 return false;
 
             Instruction? defInstr = null;
@@ -1790,6 +1860,14 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 {
                     defInstr = instr;
                     origOperand = instr.Operands[1];
+                }
+                else if (instr.OpCode == OpCode.Move && instr.Operands.Count >= 2
+                    && instr.Operands[1] is MemoryOperand leaMem
+                    && leaMem.Index == null && leaMem.Scale == 0 && leaMem.Base != null
+                    && unchecked((int)leaMem.Addend) == -table.CaseOffset)
+                {
+                    defInstr = instr;
+                    origOperand = leaMem.Base;
                 }
                 else
                 {
@@ -2244,13 +2322,59 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
 
         private bool BlockAlwaysReturns(Block startBlock, Block? stopBlock) => IsAcyclicReturningSubgraph(startBlock, stopBlock);
 
+        private Block FollowEmptyTrampolines(Block block)
+        {
+            var cur = block;
+            var visited = new HashSet<Block> { cur };
+            var exitBlock = _method.ControlFlowGraph!.ExitBlock;
+
+            while (cur.Successors.Count == 1 && cur.Successors[0] != exitBlock)
+            {
+                var isTrampoline = true;
+                Instruction? jumpInstr = null;
+
+                foreach (var instr in cur.Instructions)
+                {
+                    if (instr.OpCode == OpCode.Nop || instr.OpCode == OpCode.ShiftStack || _boilerplateInstructionIndices.Contains(instr.Index))
+                        continue;
+                    if (instr.OpCode == OpCode.Move && instr.Operands.Count >= 2
+                        && instr.Operands[0] is LocalVariable dest && instr.Operands[1] is LocalVariable
+                        && _copyAliases.ContainsKey(FormatLocalName(dest)))
+                        continue;
+                    if (instr.OpCode == OpCode.Jump && jumpInstr == null)
+                    {
+                        jumpInstr = instr;
+                        continue;
+                    }
+                    isTrampoline = false;
+                    break;
+                }
+
+                if (!isTrampoline)
+                    break;
+
+                var next = jumpInstr?.Operands.Count > 0 && jumpInstr.Operands[0] is Block targetBlock
+                    ? targetBlock
+                    : cur.Successors[0];
+
+                if (next == exitBlock || !visited.Add(next))
+                    break;
+
+                cur = next;
+            }
+
+            return cur;
+        }
+
         private bool IsBlockEffectivelyEmpty(Block block)
         {
-            foreach (var instr in block.Instructions)
+            var resolved = FollowEmptyTrampolines(block);
+            foreach (var instr in resolved.Instructions)
             {
                 if (instr.OpCode == OpCode.Nop) continue;
                 if (_boilerplateInstructionIndices.Contains(instr.Index)) continue;
-                if (instr.OpCode is OpCode.Jump or OpCode.Return or OpCode.ShiftStack) continue;
+                if (instr.OpCode is OpCode.Jump or OpCode.ShiftStack) continue;
+                if (instr.OpCode == OpCode.Return && instr.Operands.Count == 0) continue;
                 if (instr.OpCode == OpCode.Move && instr.Operands.Count >= 2
                     && instr.Operands[0] is LocalVariable dest && instr.Operands[1] is LocalVariable src
                     && _copyAliases.ContainsKey(FormatLocalName(dest))) continue;
@@ -2260,12 +2384,13 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
         }
 
         /// <summary>
-        /// True when a block consists solely of a single early-exit statement (return/continue/break),
-        /// possibly wrapped in boilerplate. Used by the guard-clause optimization.
+        /// True when a block (following any metadata-guard jump trampolines) consists solely of a
+        /// single early-exit statement (return), possibly wrapped in boilerplate. Used by the guard-clause optimization.
         /// </summary>
         private bool IsSingleEarlyExit(Block block)
         {
-            var realInstrs = block.Instructions
+            var resolved = FollowEmptyTrampolines(block);
+            var realInstrs = resolved.Instructions
                 .Where(instr => !_boilerplateInstructionIndices.Contains(instr.Index)
                                 && instr.OpCode != OpCode.Nop)
                 .ToList();
@@ -2273,9 +2398,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
             if (realInstrs.Count != 1)
                 return false;
 
-            var instr = realInstrs[0];
-            return instr.OpCode == OpCode.Return
-                   || (instr.OpCode == OpCode.Jump && instr.Operands.Count > 0 && instr.Operands[0] is Block);
+            return realInstrs[0].OpCode == OpCode.Return;
         }
 
         private string NegateConditionExpression(Block block)
@@ -2530,6 +2653,13 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
             var dest = FormatOperand(instruction.Operands[0]);
             var src = FormatOperand(instruction.Operands[1]);
 
+            // Suppress copying native MethodInfo* register boilerplate into temps.
+            if (instruction.Operands[0] is LocalVariable destMethodInfo && destMethodInfo.IsMethodInfo)
+                return;
+            if (instruction.Operands[1] is LocalVariable srcMethodInfo
+                && (srcMethodInfo.IsMethodInfo || srcMethodInfo.Name is "methodInfo" or "Il2CppMethodInfo"))
+                return;
+
             // Skip no-op self-assignments (e.g. `this = this;`, `x = x;`) - these are IL2CPP
             // register-allocation artifacts with no semantic effect.
             if (dest == src)
@@ -2596,9 +2726,14 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
 
             var target = instruction.Operands[0];
             string? callExpr = null;
+            MethodAnalysisContext? resolvedTarget = null;
+            var isStaticCall = false;
+            var firstParamSlot = instruction.OpCode == OpCode.Call ? 2 : 1;
 
             if (target is MethodAnalysisContext method)
             {
+                resolvedTarget = method;
+                isStaticCall = method.IsStatic;
                 var methodName = method.Name;
                 var typeName = method.DeclaringType?.Name ?? "";
 
@@ -2607,23 +2742,21 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                     if (instruction.OpCode == OpCode.Call)
                     {
                         var dest = FormatOperand(instruction.Operands[1]);
-                        var argsStart = 2;
-                        var args = new List<string>();
-                        for (var i = argsStart; i < instruction.Operands.Count; i++)
-                            args.Add(FormatOperand(instruction.Operands[i]));
+                        var args = GetCallArguments(instruction, 2, method);
                         writer.Write(indent);
                         writer.WriteLine($"{dest} = new {typeName}({string.Join(", ", args)});");
                     }
                     return;
                 }
 
-                // Property getter: get_Foo() → .Foo
-                if (method.IsStatic == false && instruction.Operands.Count > 2)
+                // Property getter/setter/event add/remove for instance methods
+                if (method.IsStatic == false && instruction.Operands.Count > firstParamSlot)
                 {
                     var semantics = ((IMethodInfoProvider)method).MethodSemantics;
                     if (semantics == MethodSemantics.Getter)
                     {
-                        var receiver = FormatOperand(instruction.Operands[2]);
+                        var receiver = FormatOperand(instruction.Operands[firstParamSlot]);
+                        if (IsConstantReceiver(receiver)) receiver = "this";
                         var propName = methodName[(methodName.IndexOf('_') + 1)..];
                         if (instruction.OpCode == OpCode.Call)
                         {
@@ -2637,9 +2770,12 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                     // Property setter: set_Foo(value) → .Foo = value
                     if (semantics == MethodSemantics.Setter)
                     {
-                        var receiver = FormatOperand(instruction.Operands[2]);
+                        var receiver = FormatOperand(instruction.Operands[firstParamSlot]);
+                        if (IsConstantReceiver(receiver)) receiver = "this";
                         var propName = methodName[(methodName.IndexOf('_') + 1)..];
-                        var value = instruction.Operands.Count > 3 ? FormatOperand(instruction.Operands[3]) : "null";
+                        var value = instruction.Operands.Count > firstParamSlot + 1
+                            ? FormatOperand(instruction.Operands[firstParamSlot + 1])
+                            : "null";
                         writer.Write(indent);
                         writer.WriteLine($"{receiver}.{propName} = {value};");
                         return;
@@ -2648,25 +2784,31 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                     // Event add/remove: add_Event(handler) → += handler / remove_Event(handler) → -= handler
                     if (semantics == MethodSemantics.AddOn)
                     {
-                        var receiver = FormatOperand(instruction.Operands[2]);
+                        var receiver = FormatOperand(instruction.Operands[firstParamSlot]);
+                        if (IsConstantReceiver(receiver)) receiver = "this";
                         var eventName = methodName[(methodName.IndexOf('_') + 1)..];
-                        var handler = instruction.Operands.Count > 3 ? FormatOperand(instruction.Operands[3]) : "null";
+                        var handler = instruction.Operands.Count > firstParamSlot + 1
+                            ? FormatOperand(instruction.Operands[firstParamSlot + 1])
+                            : "null";
                         writer.Write(indent);
                         writer.WriteLine($"{receiver}.{eventName} += {handler};");
                         return;
                     }
                     if (semantics == MethodSemantics.RemoveOn)
                     {
-                        var receiver = FormatOperand(instruction.Operands[2]);
+                        var receiver = FormatOperand(instruction.Operands[firstParamSlot]);
+                        if (IsConstantReceiver(receiver)) receiver = "this";
                         var eventName = methodName[(methodName.IndexOf('_') + 1)..];
-                        var handler = instruction.Operands.Count > 3 ? FormatOperand(instruction.Operands[3]) : "null";
+                        var handler = instruction.Operands.Count > firstParamSlot + 1
+                            ? FormatOperand(instruction.Operands[firstParamSlot + 1])
+                            : "null";
                         writer.Write(indent);
                         writer.WriteLine($"{receiver}.{eventName} -= {handler};");
                         return;
                     }
                 }
 
-                // Static property getter: get_Foo() → ClassName.Foo
+                // Static property getter/setter: get_Foo() → ClassName.Foo / set_Foo(val) → ClassName.Foo = val
                 if (method.IsStatic)
                 {
                     var semantics = ((IMethodInfoProvider)method).MethodSemantics;
@@ -2684,7 +2826,9 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                     if (semantics == MethodSemantics.Setter)
                     {
                         var propName = methodName[(methodName.IndexOf('_') + 1)..];
-                        var value = instruction.Operands.Count > 2 ? FormatOperand(instruction.Operands[2]) : "null";
+                        var value = instruction.Operands.Count > firstParamSlot
+                            ? FormatOperand(instruction.Operands[firstParamSlot])
+                            : "null";
                         writer.Write(indent);
                         writer.WriteLine($"{typeName}.{propName} = {value};");
                         return;
@@ -2694,8 +2838,8 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 // Unity operator methods: op_Equality → ==, op_Inequality → !=, etc.
                 if (method.IsStatic && s_operatorMethods.TryGetValue(methodName, out var op))
                 {
-                    var argsStart = instruction.OpCode == OpCode.Call ? 3 : 2;
-                    if (instruction.Operands.Count >= argsStart + 1)
+                    var argsStart = firstParamSlot;
+                    if (instruction.Operands.Count > argsStart + 1)
                     {
                         var leftOp = instruction.Operands[argsStart];
                         var rightOp = instruction.Operands[argsStart + 1];
@@ -2736,8 +2880,8 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 // Unary operator methods
                 if (method.IsStatic && s_unaryOperatorMethods.TryGetValue(methodName, out var unaryOp))
                 {
-                    var argsStart = instruction.OpCode == OpCode.Call ? 3 : 2;
-                    if (instruction.Operands.Count >= argsStart + 1)
+                    var argsStart = firstParamSlot;
+                    if (instruction.Operands.Count > argsStart)
                     {
                         var operand = FormatOperand(instruction.Operands[argsStart]);
                         if (instruction.OpCode == OpCode.Call)
@@ -2757,9 +2901,9 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
 
                 if (method.IsStatic)
                     callExpr = $"{typeName}.{methodName}";
-                else if (instruction.Operands.Count > 2)
+                else if (instruction.Operands.Count > firstParamSlot)
                 {
-                    var receiver = FormatOperand(instruction.Operands[2]);
+                    var receiver = FormatOperand(instruction.Operands[firstParamSlot]);
                     // When receiver is a literal/constant (0, 1, null, hex), IL2CPP lost track of the
                     // object - it should be 'this' (or a copy of it). A numeric literal can never be a
                     // valid C# method receiver.
@@ -2783,7 +2927,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                     && _candidates.Count > 0)
                 {
                     var candMethod = _candidates[0];
-                    var receiverIdx = instruction.OpCode == OpCode.Call ? 2 : 1;
+                    var receiverIdx = firstParamSlot;
                     if (_candidates.Count > 1 && instruction.Operands.Count > receiverIdx && instruction.Operands[receiverIdx] is LocalVariable recvVar && recvVar.Type != null)
                     {
                         var matched = _candidates.FirstOrDefault(c => ReferenceEquals(c.DeclaringType, recvVar.Type));
@@ -2791,6 +2935,8 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                             candMethod = matched;
                     }
 
+                    resolvedTarget = candMethod;
+                    isStaticCall = candMethod.IsStatic;
                     var candTypeName = candMethod.DeclaringType?.Name ?? "?";
                     var candMethodName = candMethod.Name;
 
@@ -2961,8 +3107,10 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                     // clean C# call (no /* extern */). Property accessors (get_/set_/op_) are also
                     // rendered directly. Otherwise fall back to a traceable comment.
                     callExpr = target is ulong addr
-                        ? ResolveUnityApiCall(addr, instruction) ?? FormatUnresolvedCall(_method, addr)
+                        ? ResolveUnityApiCall(addr, instruction, out resolvedTarget) ?? FormatUnresolvedCall(_method, addr)
                         : "/* extern */";
+                    if (resolvedTarget != null)
+                        isStaticCall = resolvedTarget.IsStatic;
                 }
             }
 
@@ -2973,10 +3121,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 if (instruction.OpCode == OpCode.Call)
                 {
                     var dest = FormatOperand(instruction.Operands[1]);
-                    // Constructor args start at index 2 (no receiver, just real parameters)
-                    var ctorArgs = new List<string>();
-                    for (var i = 2; i < instruction.Operands.Count; i++)
-                        ctorArgs.Add(FormatOperand(instruction.Operands[i]));
+                    var ctorArgs = GetCallArguments(instruction, 2, resolvedTarget);
                     writer.Write(indent);
                     writer.WriteLine($"{dest} = new {ctorTypeName}({string.Join(", ", ctorArgs)});");
                 }
@@ -3006,12 +3151,12 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 return;
             }
 
-            // Build the argument list, stripping the trailing IL2CPP method-info pointer (the
-            // last operand is the native Il2CppMethodInfo* which has no C# equivalent). It is
-            // emitted either as a dedicated IsMethodInfo local or, in stripped builds, as a
-            // leftover zero constant.
-            var argsStartIdx = instruction.OpCode == OpCode.Call ? 3 : 2;
-            var argsList = GetCallArguments(instruction, argsStartIdx);
+            // Build the argument list: static calls start directly at firstParamSlot, instance calls
+            // start right after the receiver. Unresolved externs keep all operands from firstParamSlot.
+            var argsStartIdx = resolvedTarget == null
+                ? firstParamSlot
+                : (isStaticCall ? firstParamSlot : firstParamSlot + 1);
+            var argsList = GetCallArguments(instruction, argsStartIdx, resolvedTarget);
 
             var argsStr = string.Join(", ", argsList);
 
@@ -3051,8 +3196,9 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
         /// caller falls back to /* extern */ for non-API calls, property accessors, operators,
         /// and methods with mangled names.
         /// </summary>
-        private string? ResolveUnityApiCall(ulong address, Instruction instruction)
+        private string? ResolveUnityApiCall(ulong address, Instruction instruction, out MethodAnalysisContext? resolvedTarget)
         {
+            resolvedTarget = null;
             if (!_method.AppContext.MethodsByAddress.TryGetValue(address, out var candidates) || candidates.Count == 0)
                 return null;
 
@@ -3060,6 +3206,8 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
             var typeName = best.DeclaringType?.Name;
             if (typeName == null || !s_knownUnityTypes.Contains(typeName))
                 return null;
+
+            resolvedTarget = best;
 
             var methodName = best.Name;
             var receiverIdx = instruction.OpCode == OpCode.Call ? 2 : 1;
@@ -3134,7 +3282,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
         /// leftover zero constant. When the target method is known we also drop any trailing args
         /// beyond its signature (the method-info may have been mis-counted).
         /// </summary>
-        private List<string> GetCallArguments(Instruction instruction, int argsStartIdx)
+        private List<string> GetCallArguments(Instruction instruction, int argsStartIdx, MethodAnalysisContext? resolvedTarget = null)
         {
             var args = new List<object>();
             for (var i = argsStartIdx; i < instruction.Operands.Count; i++)
@@ -3144,14 +3292,14 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
             if (args.Count > 0 && args[^1] is LocalVariable lastLocal && lastLocal.IsMethodInfo)
                 args.RemoveAt(args.Count - 1);
 
-            // If the target is known, trim to the declared parameter count (+1 for the receiver).
-            if (instruction.Operands[0] is MethodAnalysisContext targetMethod)
+            // If the target is known, trim trailing extra operands (such as null MethodInfo*) beyond its declared parameters.
+            var targetMethod = resolvedTarget ?? instruction.Operands[0] as MethodAnalysisContext;
+            if (targetMethod != null)
             {
-                var expected = targetMethod.Parameters.Count + (targetMethod.IsStatic ? 0 : 1);
+                var expected = targetMethod.Parameters.Count;
                 while (args.Count > expected)
                 {
-                    // Prefer trimming a trailing zero leftover method-info over real arguments.
-                    if (args.Count > 0 && IsZero(args[^1]))
+                    if (args.Count > 0 && (IsZero(args[^1]) || args[^1] is LocalVariable { IsMethodInfo: true }))
                         args.RemoveAt(args.Count - 1);
                     else
                         break;
@@ -4014,6 +4162,8 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 var field = FindFieldByOffset(_method.DeclaringType, (long)mem.Addend);
                 if (field != null)
                 {
+                    if (field.Name == "<>4__this")
+                        return "this";
                     var baseName = "this";
                     return $"{baseName}.{CleanClosureFieldName(field.Name, field.DeclaringType)}";
                 }

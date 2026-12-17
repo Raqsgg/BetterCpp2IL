@@ -218,32 +218,111 @@ public static class X86JumpTableResolver
             }
         }
 
+        var indexByIp = new Dictionary<ulong, int>(sortedInstructions.Count);
+        for (var i = 0; i < sortedInstructions.Count; i++)
+            indexByIp[sortedInstructions[i].IP] = i;
+
         foreach (var (leaIp, reg) in candidateLeas)
         {
-            var hasNonTableUse = false;
-            for (var i = 0; i < sortedInstructions.Count; i++)
-            {
-                var insn = sortedInstructions[i];
-                if (insn.IP == leaIp || skipped.Contains(insn.IP) || jumpTablesByJumpIp.ContainsKey(insn.IP))
-                    continue;
+            if (!indexByIp.TryGetValue(leaIp, out var leaIndex))
+                continue;
 
-                // Unmanaged noreturn raise helpers followed by int3 never consume imageBase.
-                if (insn.Mnemonic == Mnemonic.Call && i + 1 < sortedInstructions.Count && sortedInstructions[i + 1].Mnemonic == Mnemonic.Int3)
-                    continue;
-
-                if (ReadsRegister(insn, reg))
-                {
-                    hasNonTableUse = true;
-                    break;
-                }
-            }
-
-            if (!hasNonTableUse)
+            if (!HasReachableNonTableRead(sortedInstructions, indexByIp, leaIndex, reg, skipped, jumpTablesByJumpIp))
                 skipped.Add(leaIp);
         }
 
         return skipped;
     }
+
+    private static bool HasReachableNonTableRead(
+        List<Instruction> sortedInstructions,
+        Dictionary<ulong, int> indexByIp,
+        int leaIndex,
+        Register reg,
+        HashSet<ulong> skipped,
+        Dictionary<ulong, ResolvedJumpTable> jumpTablesByJumpIp)
+    {
+        var visited = new HashSet<int>();
+        var queue = new Queue<int>();
+        if (leaIndex + 1 < sortedInstructions.Count)
+            queue.Enqueue(leaIndex + 1);
+
+        while (queue.Count > 0)
+        {
+            var idx = queue.Dequeue();
+            while (idx >= 0 && idx < sortedInstructions.Count && visited.Add(idx))
+            {
+                var insn = sortedInstructions[idx];
+                if (insn.Mnemonic is Mnemonic.Ret or Mnemonic.Int3 or Mnemonic.Ud2)
+                {
+                    if (insn.Mnemonic == Mnemonic.Ret && reg == Register.RAX)
+                        return true;
+                    break;
+                }
+
+                // Unmanaged noreturn raise helpers followed by int3 never consume imageBase.
+                if (insn.Mnemonic == Mnemonic.Call && idx + 1 < sortedInstructions.Count && sortedInstructions[idx + 1].Mnemonic == Mnemonic.Int3)
+                    break;
+
+                if (jumpTablesByJumpIp.TryGetValue(insn.IP, out var jt))
+                {
+                    foreach (var targetVa in jt.TargetAddresses)
+                    {
+                        if (indexByIp.TryGetValue(targetVa, out var targetIdx) && !visited.Contains(targetIdx))
+                            queue.Enqueue(targetIdx);
+                    }
+                    if (jt.DefaultTargetAddress is ulong defVa && indexByIp.TryGetValue(defVa, out var defIdx) && !visited.Contains(defIdx))
+                        queue.Enqueue(defIdx);
+                    break;
+                }
+
+                if (!skipped.Contains(insn.IP))
+                {
+                    if (ReadsRegister(insn, reg))
+                        return true;
+
+                    if (OverwritesRegister(insn, reg))
+                        break;
+                }
+
+                if (insn.Mnemonic == Mnemonic.Jmp)
+                {
+                    if (insn.Op0Kind != OpKind.Register && indexByIp.TryGetValue(insn.NearBranchTarget, out var jmpIdx) && !visited.Contains(jmpIdx))
+                        queue.Enqueue(jmpIdx);
+                    break;
+                }
+
+                if (insn.FlowControl == FlowControl.ConditionalBranch)
+                {
+                    if (indexByIp.TryGetValue(insn.NearBranchTarget, out var branchIdx) && !visited.Contains(branchIdx))
+                        queue.Enqueue(branchIdx);
+                }
+
+                idx++;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool OverwritesRegister(Instruction insn, Register fullReg)
+    {
+        if (insn.Op0Kind != OpKind.Register || insn.Op0Register.GetFullRegister() != fullReg)
+            return false;
+
+        if (insn.Mnemonic is Mnemonic.Lea or Mnemonic.Mov or Mnemonic.Movsxd or Mnemonic.Movzx or Mnemonic.Pop)
+            return true;
+
+        return IsSelfZeroing(insn, fullReg);
+    }
+
+    private static bool IsSelfZeroing(Instruction insn, Register fullReg) =>
+        insn.Mnemonic is Mnemonic.Xor or Mnemonic.Sub
+        && insn.OpCount >= 2
+        && insn.Op0Kind == OpKind.Register
+        && insn.Op1Kind == OpKind.Register
+        && insn.Op0Register.GetFullRegister() == fullReg
+        && insn.Op1Register.GetFullRegister() == fullReg;
 
     private static bool ReadsRegister(Instruction insn, Register fullReg)
     {
@@ -253,11 +332,14 @@ public static class X86JumpTableResolver
         if (insn.Mnemonic == Mnemonic.Ret)
             return fullReg == Register.RAX;
 
+        if (IsSelfZeroing(insn, fullReg))
+            return false;
+
         if (insn.Op0Kind == OpKind.Memory && (insn.MemoryBase.GetFullRegister() == fullReg || insn.MemoryIndex.GetFullRegister() == fullReg))
             return true;
 
-        // Instruction writes Op0 only (Lea, Mov, Movsxd, Movzx) vs reads Op0 (Cmp, Test, Add, Sub, etc.).
-        var op0IsPureWrite = insn.Mnemonic is Mnemonic.Lea or Mnemonic.Mov or Mnemonic.Movsxd or Mnemonic.Movzx;
+        // Instruction writes Op0 only (Lea, Mov, Movsxd, Movzx, Pop) vs reads Op0 (Cmp, Test, Add, Sub, etc.).
+        var op0IsPureWrite = insn.Mnemonic is Mnemonic.Lea or Mnemonic.Mov or Mnemonic.Movsxd or Mnemonic.Movzx or Mnemonic.Pop;
         if (!op0IsPureWrite && insn.Op0Kind == OpKind.Register && insn.Op0Register.GetFullRegister() == fullReg)
             return true;
 

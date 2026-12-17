@@ -237,6 +237,11 @@ public static class LocalVariables
             changed |= PropagateFromCallParameters(method);
             changed |= MetadataResolver.ResolveFieldOffsets(method);
             changed |= PropagateTypesOnce(method);
+
+            // Backward phi propagation can poison an unrelated null-check branch if run before
+            // def-site field/call propagation settles, so only try it once forward passes pause.
+            if (!changed)
+                changed |= PropagatePhiBackward(method);
         }
     }
 
@@ -416,35 +421,64 @@ public static class LocalVariables
         return false;
     }
 
-    // A phi is a copy from each predecessor's value, so types flow both ways across it - mirroring
-    // the bidirectional Move copies it decays into once SSA is destroyed.
+    // A phi merges predecessor values: during forward propagation, only propagate when typed
+    // inputs agree on a single type so unrelated branches sharing a register (e.g. throw blocks)
+    // don't poison downstream inference.
     private static bool PropagatePhi(Instruction phi)
     {
-        if (phi.Operands[0] is not LocalVariable destination)
+        if (phi.Operands[0] is not LocalVariable destination || destination.Type != null)
             return false;
 
-        var changed = false;
-
-        // Forward: an untyped phi result takes the type of any typed input.
-        if (destination.Type == null)
+        TypeAnalysisContext? agreedType = null;
+        for (var i = 1; i < phi.Operands.Count; i++)
         {
-            for (var i = 1; i < phi.Operands.Count; i++)
-            {
-                if (phi.Operands[i] is LocalVariable { Type: { } inputType })
-                {
-                    changed = SetTypeIfUnknown(destination, inputType);
-                    break;
-                }
-            }
+            if (phi.Operands[i] is not LocalVariable { Type: { } inputType })
+                continue;
+
+            if (agreedType == null)
+                agreedType = inputType;
+            else if (!ReferenceEquals(agreedType, inputType))
+                return false;
         }
 
-        // Backward: a typed phi result types each of its still-untyped inputs.
-        if (destination.Type != null)
+        return agreedType != null && SetTypeIfUnknown(destination, agreedType);
+    }
+
+    private static bool PropagatePhiBackward(MethodAnalysisContext method)
+    {
+        var changed = false;
+
+        foreach (var block in method.ControlFlowGraph!.Blocks)
         {
-            for (var i = 1; i < phi.Operands.Count; i++)
+            // Skip throw/interrupt blocks (e.g. shared raise_null_ref targets) so scratch
+            // registers passed into runtime helpers never propagate back across branches.
+            if (block.Instructions.Any(i => i.OpCode == OpCode.Interrupt))
+                continue;
+
+            foreach (var phi in block.Instructions)
             {
-                if (phi.Operands[i] is LocalVariable input)
-                    changed |= SetTypeIfUnknown(input, destination.Type);
+                if (phi.OpCode != OpCode.Phi || phi.Operands[0] is not LocalVariable { Type: { } destType })
+                    continue;
+
+                // Refuse backward propagation if any typed input already conflicts with destType.
+                var hasConflict = false;
+                for (var i = 1; i < phi.Operands.Count; i++)
+                {
+                    if (phi.Operands[i] is LocalVariable { Type: { } inputType } && !ReferenceEquals(inputType, destType))
+                    {
+                        hasConflict = true;
+                        break;
+                    }
+                }
+
+                if (hasConflict)
+                    continue;
+
+                for (var i = 1; i < phi.Operands.Count; i++)
+                {
+                    if (phi.Operands[i] is LocalVariable input)
+                        changed |= SetTypeIfUnknown(input, destType);
+                }
             }
         }
 
