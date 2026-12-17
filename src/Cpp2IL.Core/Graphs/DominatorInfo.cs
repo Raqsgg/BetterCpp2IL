@@ -11,119 +11,168 @@ public class DominatorInfo
     public Dictionary<Block, HashSet<Block>> PostDominators = new();
     public Dictionary<Block, HashSet<Block>> Dominators = new();
 
+    private readonly Dictionary<Block, int> _domIn = new();
+    private readonly Dictionary<Block, int> _domOut = new();
+
     public DominatorInfo(ISILControlFlowGraph graph)
     {
-        CalculateDominators(graph);
-        CalculatePostDominators(graph);
-        CalculateImmediateDominators(graph);
-        CalculateImmediatePostDominators(graph);
+        ImmediateDominators = ComputeImmediateDominators(graph, graph.EntryBlock, b => b.Successors, b => b.Predecessors);
+        ImmediatePostDominators = ComputeImmediateDominators(graph, graph.ExitBlock, b => b.Predecessors, b => b.Successors);
         CalculateDominanceFrontiers(graph);
         BuildDominanceTree();
+        ComputeDominanceIntervals(graph.EntryBlock);
     }
 
     public bool Dominates(Block a, Block b)
     {
         if (a == b)
             return true;
-        return Dominators.TryGetValue(b, out var doms) && doms.Contains(a);
+
+        return _domIn.TryGetValue(a, out var aIn)
+               && _domIn.TryGetValue(b, out var bIn)
+               && _domOut.TryGetValue(a, out var aOut)
+               && bIn >= aIn && bIn <= aOut;
     }
 
     private void BuildDominanceTree()
     {
-        foreach (var block in ImmediateDominators.Keys)
+        foreach (var (block, immediateDominator) in ImmediateDominators)
         {
-            var immediateDominator = ImmediateDominators[block];
             if (immediateDominator == null) continue;
 
-            if (!DominanceTree.ContainsKey(immediateDominator))
-                DominanceTree[immediateDominator] = [];
+            if (!DominanceTree.TryGetValue(immediateDominator, out var children))
+            {
+                children = [];
+                DominanceTree[immediateDominator] = children;
+            }
 
-            DominanceTree[immediateDominator].Add(block);
+            children.Add(block);
         }
     }
 
-    private void CalculateDominators(ISILControlFlowGraph graph)
+    private void ComputeDominanceIntervals(Block root)
     {
-        Dominators.Clear();
+        var timer = 0;
+        var stack = new Stack<(Block Node, bool Exiting)>();
+        stack.Push((root, false));
 
-        // Entry block dominates itself, all others are initialized with all blocks
-        foreach (var block in graph.Blocks)
+        while (stack.Count > 0)
         {
-            if (block == graph.EntryBlock)
-                Dominators[block] = [block];
-            else
-                Dominators[block] = new HashSet<Block>(graph.Blocks);
-        }
-
-        var changed = true;
-
-        // Get dominators
-        while (changed)
-        {
-            changed = false;
-
-            foreach (var block in graph.Blocks)
+            var (node, exiting) = stack.Pop();
+            if (exiting)
             {
-                if (block == graph.EntryBlock)
-                    continue;
+                _domOut[node] = timer++;
+                continue;
+            }
 
-                var tempDoms = block.Predecessors.Count == 0
-                    ? new HashSet<Block>()
-                    : new HashSet<Block>(Dominators[block.Predecessors[0]]);
+            _domIn[node] = timer++;
+            stack.Push((node, true));
 
-                for (var i = 1; i < block.Predecessors.Count; i++)
-                    tempDoms.IntersectWith(Dominators[block.Predecessors[i]]);
-
-                tempDoms.Add(block);
-
-                if (!tempDoms.SetEquals(Dominators[block]))
-                {
-                    Dominators[block] = tempDoms;
-                    changed = true;
-                }
+            if (DominanceTree.TryGetValue(node, out var children))
+            {
+                for (var i = children.Count - 1; i >= 0; i--)
+                    stack.Push((children[i], false));
             }
         }
     }
 
-    private void CalculatePostDominators(ISILControlFlowGraph graph)
+    /// <summary>
+    /// Computes immediate dominators using Cooper-Harvey-Kennedy iterative algorithm over RPO,
+    /// avoiding O(N^2) HashSet intersections on large graphs.
+    /// </summary>
+    private static Dictionary<Block, Block?> ComputeImmediateDominators(
+        ISILControlFlowGraph graph,
+        Block root,
+        System.Func<Block, List<Block>> getOutEdges,
+        System.Func<Block, List<Block>> getInEdges)
     {
-        PostDominators.Clear();
-
+        var result = new Dictionary<Block, Block?>(graph.Blocks.Count);
         foreach (var block in graph.Blocks)
+            result[block] = null;
+
+        // Iterative post-order DFS to produce reverse post-order without recursion.
+        var postOrder = new List<Block>();
+        var visited = new HashSet<Block> { root };
+        var dfs = new Stack<(Block Node, int ChildIdx)>();
+        dfs.Push((root, 0));
+
+        while (dfs.Count > 0)
         {
-            if (block == graph.ExitBlock)
-                PostDominators[block] = [block];
+            var (node, childIdx) = dfs.Pop();
+            var children = getOutEdges(node);
+            if (childIdx < children.Count)
+            {
+                dfs.Push((node, childIdx + 1));
+                var next = children[childIdx];
+                if (visited.Add(next))
+                    dfs.Push((next, 0));
+            }
             else
-                PostDominators[block] = new HashSet<Block>(graph.Blocks);
+            {
+                postOrder.Add(node);
+            }
+        }
+
+        var n = postOrder.Count;
+        var rpoBlocks = new Block[n];
+        var rpoIndex = new Dictionary<Block, int>(n);
+        for (var i = 0; i < n; i++)
+        {
+            var block = postOrder[n - 1 - i];
+            rpoBlocks[i] = block;
+            rpoIndex[block] = i;
+        }
+
+        var idoms = new int[n];
+        System.Array.Fill(idoms, -1);
+        idoms[0] = 0;
+
+        int Intersect(int b1, int b2)
+        {
+            var f1 = b1;
+            var f2 = b2;
+            while (f1 != f2)
+            {
+                while (f1 > f2)
+                    f1 = idoms[f1];
+                while (f2 > f1)
+                    f2 = idoms[f2];
+            }
+            return f1;
         }
 
         var changed = true;
-
         while (changed)
         {
             changed = false;
-
-            foreach (var block in graph.Blocks)
+            for (var b = 1; b < n; b++)
             {
-                if (block.Successors.Count == 0 && block != graph.ExitBlock)
-                    continue;
+                var preds = getInEdges(rpoBlocks[b]);
+                var newIdom = -1;
 
-                var tempPostDoms = block.Successors.Count == 0
-                    ? new HashSet<Block>()
-                    : new HashSet<Block>(PostDominators[block.Successors[0]]);
-
-                for (var i = 1; i < block.Successors.Count; i++)
-                    tempPostDoms.IntersectWith(PostDominators[block.Successors[i]]);
-
-                tempPostDoms.Add(block);
-
-                if (!tempPostDoms.SetEquals(PostDominators[block]))
+                for (var i = 0; i < preds.Count; i++)
                 {
-                    PostDominators[block] = tempPostDoms;
+                    if (!rpoIndex.TryGetValue(preds[i], out var p) || idoms[p] == -1)
+                        continue;
+
+                    newIdom = newIdom == -1 ? p : Intersect(p, newIdom);
+                }
+
+                if (newIdom != -1 && idoms[b] != newIdom)
+                {
+                    idoms[b] = newIdom;
                     changed = true;
                 }
             }
         }
+
+        for (var b = 1; b < n; b++)
+        {
+            if (idoms[b] >= 0)
+                result[rpoBlocks[b]] = rpoBlocks[idoms[b]];
+        }
+
+        return result;
     }
 
     private void CalculateDominanceFrontiers(ISILControlFlowGraph graph)
@@ -153,50 +202,5 @@ public class DominatorInfo
                 }
             }
         }
-    }
-
-    private void CalculateImmediatePostDominators(ISILControlFlowGraph graph)
-    {
-        foreach (var block in graph.Blocks)
-            ImmediatePostDominators[block] = ClosestStrictDominator(block, PostDominators);
-    }
-
-    private void CalculateImmediateDominators(ISILControlFlowGraph graph)
-    {
-        foreach (var block in graph.Blocks)
-            ImmediateDominators[block] = ClosestStrictDominator(block, Dominators);
-    }
-
-    /// <summary>
-    /// Returns the (post-)dominator of <paramref name="block"/> closest to it, i.e. its immediate
-    /// (post-)dominator. The strict (post-)dominators of a block form a chain under the domination
-    /// relation, so the closest one is simply the one with the largest (post-)dominator set.
-    /// Returns null for the root (entry/exit) or any block with no strict (post-)dominators.
-    /// </summary>
-    private static Block? ClosestStrictDominator(Block block, Dictionary<Block, HashSet<Block>> dominators)
-    {
-        if (!dominators.TryGetValue(block, out var doms))
-            return null;
-
-        Block? closest = null;
-        var closestCount = -1;
-
-        foreach (var candidate in doms)
-        {
-            if (candidate == block)
-                continue;
-
-            if (dominators.TryGetValue(candidate, out var candDoms))
-            {
-                var count = candDoms.Count;
-                if (count > closestCount)
-                {
-                    closestCount = count;
-                    closest = candidate;
-                }
-            }
-        }
-
-        return closest;
     }
 }

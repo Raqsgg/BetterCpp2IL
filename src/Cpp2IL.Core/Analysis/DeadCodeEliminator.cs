@@ -22,48 +22,59 @@ public static class DeadCodeEliminator
 
     public static void Run(ISILControlFlowGraph cfg)
     {
-        // Removing a dead definition can make its operands dead in turn, so iterate to a fixpoint.
-        // This is monotonic (each pass only nops instructions) and therefore always terminates.
-        var changed = true;
-        while (changed)
-        {
-            changed = false;
-
-            var useCounts = CountUses(cfg);
-
-            foreach (var block in cfg.Blocks)
-            {
-                foreach (var instruction in block.Instructions)
-                {
-                    if (!IsRemovable(instruction.OpCode))
-                        continue;
-
-                    // Only definitions of a register local are candidates. Stores have a memory or
-                    // field destination (Destination is not a local) and are never dead.
-                    if (instruction.Destination is not LocalVariable destination)
-                        continue;
-
-                    if (useCounts.TryGetValue(destination, out var count) && count > 0)
-                        continue;
-
-                    instruction.OpCode = OpCode.Nop;
-                    instruction.Operands = [];
-                    changed = true;
-                }
-            }
-        }
-    }
-
-    private static Dictionary<LocalVariable, int> CountUses(ISILControlFlowGraph cfg)
-    {
-        var counts = new Dictionary<LocalVariable, int>();
+        var defOf = new Dictionary<LocalVariable, Instruction>();
+        var useCounts = new Dictionary<LocalVariable, int>();
+        var removableCandidates = new List<Instruction>();
 
         foreach (var block in cfg.Blocks)
+        {
             foreach (var instruction in block.Instructions)
-                foreach (var used in UsedLocals(instruction))
-                    counts[used] = counts.TryGetValue(used, out var c) ? c + 1 : 1;
+            {
+                if (instruction.Destination is LocalVariable dest)
+                    defOf[dest] = instruction;
 
-        return counts;
+                foreach (var used in UsedLocals(instruction))
+                    useCounts[used] = useCounts.TryGetValue(used, out var c) ? c + 1 : 1;
+
+                if (IsRemovable(instruction.OpCode) && instruction.Destination is LocalVariable)
+                    removableCandidates.Add(instruction);
+            }
+        }
+
+        var worklist = new Queue<Instruction>();
+        foreach (var instruction in removableCandidates)
+        {
+            var dest = (LocalVariable)instruction.Destination!;
+            if (!useCounts.TryGetValue(dest, out var count) || count == 0)
+                worklist.Enqueue(instruction);
+        }
+
+        while (worklist.Count > 0)
+        {
+            var instruction = worklist.Dequeue();
+            if (instruction.OpCode == OpCode.Nop || !IsRemovable(instruction.OpCode))
+                continue;
+
+            if (instruction.Destination is not LocalVariable destination)
+                continue;
+            if (useCounts.TryGetValue(destination, out var count) && count > 0)
+                continue;
+
+            var oldSources = new List<LocalVariable>(UsedLocals(instruction));
+            instruction.OpCode = OpCode.Nop;
+            instruction.Operands = [];
+
+            foreach (var used in oldSources)
+            {
+                if (!useCounts.TryGetValue(used, out var prev) || prev <= 0)
+                    continue;
+
+                var next = prev - 1;
+                useCounts[used] = next;
+                if (next == 0 && defOf.TryGetValue(used, out var defInstr) && IsRemovable(defInstr.OpCode))
+                    worklist.Enqueue(defInstr);
+            }
+        }
     }
 
     /// <summary>

@@ -616,6 +616,7 @@ internal static class Program
                 {
                     var filter = new HashSet<string>(options.TypeFilter!.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries));
                     CSharpSourceOutputFormat.TypeFilter = filter;
+                    AnnotatedIrOutputFormat.TypeFilter = filter;
                     Logger.VerboseNewline($"Applied type filter: [{string.Join(", ", filter)}]");
                 }
             }

@@ -21,9 +21,9 @@ public class StackAnalyzer
     private Dictionary<Block, int> _blockRevisitCount = [];
 
     /// <summary>
-    /// Max allowed count of blocks to visit (-1 for no limit).
+    /// Max allowed count of block visits (-1 for no limit; per-block revisit cap still bounds cycles).
     /// </summary>
-    public static int MaxBlockVisitCount = 2000;
+    public static int MaxBlockVisitCount = -1;
 
     public static void Analyze(MethodAnalysisContext method)
     {
@@ -71,7 +71,7 @@ public class StackAnalyzer
 
                     if (op is StackOffset offset)
                     {
-                        var state = _instructionState[instruction].Size;
+                        var state = _instructionState.TryGetValue(instruction, out var st) ? st.Size : 0;
                         var actual = state + offset.Offset;
                         instruction.Operands[i] = new StackOffset(actual);
                     }
@@ -80,65 +80,67 @@ public class StackAnalyzer
         }
     }
 
-    // Traverse the graph and calculate the stack state for each block and instruction
-    private void TraverseGraph(Block block, int visitedBlockCount = 0)
+    // Traverse the graph iteratively and calculate the stack state for each block and instruction.
+    // Using an explicit worklist avoids StackOverflowException on deeply chained graphs (>2,000 blocks).
+    private void TraverseGraph(Block entryBlock)
     {
-        // Copy current state
-        var incomingState = _inComingState[block];
-        var currentState = incomingState.Copy();
+        var queue = new Queue<Block>();
+        queue.Enqueue(entryBlock);
+        var visits = 0;
 
-        // Process instructions
-        foreach (var instruction in block.Instructions)
+        while (queue.Count > 0)
         {
-            _instructionState[instruction] = currentState;
+            var block = queue.Dequeue();
+            visits++;
+            if (MaxBlockVisitCount != -1 && visits > MaxBlockVisitCount)
+                break;
 
-            if (instruction.OpCode == OpCode.ShiftStack)
+            var incomingState = _inComingState[block];
+            var currentState = incomingState.Copy();
+
+            foreach (var instruction in block.Instructions)
             {
-                var offset = (int)instruction.Operands[0];
-                currentState = currentState.Copy();
-                currentState.Size += offset;
-            }
-            else if (block.Instructions[block.Instructions.Count - 1] == instruction && block.BlockType == BlockType.TailCall)
-            {
-                // Tail calls clear stack
-                currentState = currentState.Copy();
-                currentState.Size = 0;
-            }
-        }
+                _instructionState[instruction] = currentState;
 
-        // Tail calls clear stack
-        if (block.BlockType == BlockType.TailCall)
-            currentState.Size = 0;
-
-        _outGoingState[block] = currentState;
-
-        visitedBlockCount++;
-
-        if (MaxBlockVisitCount != -1 && visitedBlockCount > MaxBlockVisitCount)
-            return;
-
-        // Visit successors
-        foreach (var successor in block.Successors)
-        {
-            // Already visited
-            if (_inComingState.TryGetValue(successor, out var existingState))
-            {
-                if (existingState.Size != currentState.Size)
+                if (instruction.OpCode == OpCode.ShiftStack)
                 {
-                    _blockRevisitCount.TryGetValue(successor, out var count);
-                    if (count >= 3)
-                        continue;
-                    _blockRevisitCount[successor] = count + 1;
-
-                    _inComingState[successor] = currentState.Copy();
-                    TraverseGraph(successor, visitedBlockCount + 1);
+                    var offset = (int)instruction.Operands[0];
+                    currentState = currentState.Copy();
+                    currentState.Size += offset;
+                }
+                else if (block.Instructions[^1] == instruction && block.BlockType == BlockType.TailCall)
+                {
+                    // Tail calls clear stack
+                    currentState = currentState.Copy();
+                    currentState.Size = 0;
                 }
             }
-            else
+
+            if (block.BlockType == BlockType.TailCall)
+                currentState.Size = 0;
+
+            _outGoingState[block] = currentState;
+
+            foreach (var successor in block.Successors)
             {
-                // Set incoming delta and add to queue
-                _inComingState[successor] = currentState.Copy();
-                TraverseGraph(successor, visitedBlockCount + 1);
+                if (_inComingState.TryGetValue(successor, out var existingState))
+                {
+                    if (existingState.Size != currentState.Size)
+                    {
+                        _blockRevisitCount.TryGetValue(successor, out var count);
+                        if (count >= 3)
+                            continue;
+                        _blockRevisitCount[successor] = count + 1;
+
+                        _inComingState[successor] = currentState.Copy();
+                        queue.Enqueue(successor);
+                    }
+                }
+                else
+                {
+                    _inComingState[successor] = currentState.Copy();
+                    queue.Enqueue(successor);
+                }
             }
         }
     }

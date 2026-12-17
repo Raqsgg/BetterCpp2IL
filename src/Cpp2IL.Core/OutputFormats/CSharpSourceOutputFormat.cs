@@ -732,7 +732,11 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
         // `return returnValue;` yields that single value (safe even through join blocks).
         private string? _singleReturnValue;
 
-        // Locals that are provably boolean-valued (IL2CPP stores bool in int locals, so a `flag`
+        // Pair Newobj allocations with their immediately following .ctor CallVoid in the same block
+        // so constructor arguments (e.g. `new WaitForSeconds(0.2f)`) are preserved.
+        private readonly Dictionary<int, (object Dest, object Type)> _pairedNewobjByCtorIndex = new();
+        // Suppress standalone Newobj emission when paired with a .ctor call.
+        private readonly Dictionary<int, int> _pairedNewobjIndices = new();
         // compared with `!= 0`/`== 0` everywhere is really a `bool`). Computed per-method.
         private HashSet<LocalVariable>? _booleanLocals;
 
@@ -843,6 +847,9 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
 
             // Pre-scan: aggressive copy propagation for redundant local-to-local moves
             PerformCopyPropagation(cfg);
+
+            // Pre-scan: pair Newobj allocations with their following .ctor CallVoid
+            PairNewobjConstructors(cfg);
 
             // Pre-scan: assign human-readable names based on type
             BuildFriendlyLocalNames(cfg);
@@ -2739,7 +2746,15 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
 
                 if (methodName == ".ctor")
                 {
-                    if (instruction.OpCode == OpCode.Call)
+                    if (_pairedNewobjByCtorIndex.TryGetValue(instruction.Index, out var paired))
+                    {
+                        var dest = FormatOperand(paired.Dest);
+                        var ctorTypeName = FormatTypeOperand(paired.Type);
+                        var args = GetCallArguments(instruction, firstParamSlot + 1, method);
+                        writer.Write(indent);
+                        writer.WriteLine($"{dest} = new {ctorTypeName}({string.Join(", ", args)});");
+                    }
+                    else if (instruction.OpCode == OpCode.Call)
                     {
                         var dest = FormatOperand(instruction.Operands[1]);
                         var args = GetCallArguments(instruction, 2, method);
@@ -2940,7 +2955,9 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                     var candTypeName = candMethod.DeclaringType?.Name ?? "?";
                     var candMethodName = candMethod.Name;
 
-                    if (candMethod.IsStatic)
+                    if (candMethodName == ".ctor" && _pairedNewobjByCtorIndex.ContainsKey(instruction.Index))
+                        callExpr = $"__CTOR__{candTypeName}";
+                    else if (candMethod.IsStatic)
                         callExpr = $"{candTypeName}.{candMethodName}";
                     else if (instruction.Operands.Count > receiverIdx)
                     {
@@ -3117,15 +3134,23 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
             // Handle constructor marker: callExpr = "__CTOR__TypeName"
             if (callExpr != null && callExpr.StartsWith("__CTOR__"))
             {
-                var ctorTypeName = callExpr.Substring(8);
-                if (instruction.OpCode == OpCode.Call)
+                if (_pairedNewobjByCtorIndex.TryGetValue(instruction.Index, out var paired))
                 {
+                    var ctorTypeName = FormatTypeOperand(paired.Type);
+                    var dest = FormatOperand(paired.Dest);
+                    var ctorArgs = GetCallArguments(instruction, firstParamSlot + 1, resolvedTarget);
+                    writer.Write(indent);
+                    writer.WriteLine($"{dest} = new {ctorTypeName}({string.Join(", ", ctorArgs)});");
+                }
+                else if (instruction.OpCode == OpCode.Call)
+                {
+                    var ctorTypeName = callExpr.Substring(8);
                     var dest = FormatOperand(instruction.Operands[1]);
                     var ctorArgs = GetCallArguments(instruction, 2, resolvedTarget);
                     writer.Write(indent);
                     writer.WriteLine($"{dest} = new {ctorTypeName}({string.Join(", ", ctorArgs)});");
                 }
-                // For CallVoid: suppress — the Newobj instruction already emitted `new TypeName()`
+                // For unpaired CallVoid (e.g. parameterless base() or already emitted): skip if paired, else emit
                 return;
             }
 
@@ -3385,6 +3410,74 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 writer.Write(indent);
                 writer.WriteLine("return;");
             }
+        }
+
+        private void PairNewobjConstructors(ISILControlFlowGraph cfg)
+        {
+            foreach (var block in cfg.Blocks)
+            {
+                for (var i = 0; i < block.Instructions.Count; i++)
+                {
+                    var newobj = block.Instructions[i];
+                    if (newobj.OpCode != OpCode.Newobj || newobj.Operands.Count < 2 || newobj.Operands[0] is not LocalVariable newLocal)
+                        continue;
+
+                    var targetName = ResolveLocalName(newLocal);
+                    var pairedCtor = FindMatchingCtorCall(block, i + 1, newLocal, targetName);
+                    if (pairedCtor != null)
+                    {
+                        _pairedNewobjByCtorIndex[pairedCtor.Index] = (newobj.Operands[0], newobj.Operands[1]);
+                        _pairedNewobjIndices[newobj.Index] = pairedCtor.Index;
+                        _boilerplateInstructionIndices.Add(newobj.Index);
+                    }
+                }
+            }
+        }
+
+        private Instruction? FindMatchingCtorCall(Block startBlock, int startInstrIdx, LocalVariable newLocal, string targetName)
+        {
+            var curBlock = startBlock;
+            var curIdx = startInstrIdx;
+
+            for (var hop = 0; hop < 4; hop++)
+            {
+                for (var j = curIdx; j < curBlock.Instructions.Count; j++)
+                {
+                    var candidate = curBlock.Instructions[j];
+                    if (candidate.OpCode is OpCode.CallVoid or OpCode.Call && candidate.Operands.Count >= 2)
+                    {
+                        var isCtor = candidate.Operands[0] is MethodAnalysisContext m && m.Name == ".ctor";
+                        if (!isCtor && candidate.Operands[0] is ulong addr
+                            && _method.AppContext.MethodsByAddress.TryGetValue(addr, out var cands))
+                            isCtor = cands.Any(c => c.Name == ".ctor");
+
+                        if (isCtor)
+                        {
+                            var recIdx = candidate.OpCode == OpCode.Call ? 2 : 1;
+                            if (candidate.Operands.Count > recIdx && candidate.Operands[recIdx] is LocalVariable recLocal
+                                && (ReferenceEquals(recLocal, newLocal) || ResolveLocalName(recLocal) == targetName))
+                                return candidate;
+                        }
+                    }
+
+                    // Stop if another Newobj overwrites the same variable before a .ctor is reached.
+                    if (candidate.OpCode == OpCode.Newobj && candidate.Operands.Count > 0 && candidate.Operands[0] is LocalVariable overwrote
+                        && (ReferenceEquals(overwrote, newLocal) || ResolveLocalName(overwrote) == targetName))
+                        return null;
+                }
+
+                if (curBlock.Successors.Count != 1)
+                    break;
+
+                var next = curBlock.Successors[0];
+                if (next.Predecessors.Count != 1 && !(hop == 0 && curBlock.BlockType == BlockType.Call))
+                    break;
+
+                curBlock = next;
+                curIdx = 0;
+            }
+
+            return null;
         }
 
         private void WriteNewobj(IndentedTextWriter writer, Instruction instruction, string indent)

@@ -13,16 +13,22 @@ public static class LocalVariables
     {
         var cfg = method.ControlFlowGraph!;
 
-        // Get all registers
-        var registers = new List<Register>();
-        foreach (var instruction in cfg.Instructions)
-            registers.AddRange(GetRegisters(instruction));
+        var instructions = cfg.Instructions;
 
-        // Remove duplicates
-        registers = registers.Distinct().ToList();
+        // Get all unique registers in CFG order
+        var registerSet = new HashSet<Register>();
+        var registers = new List<Register>();
+        foreach (var instruction in instructions)
+        {
+            foreach (var register in GetRegisters(instruction))
+            {
+                if (registerSet.Add(register))
+                    registers.Add(register);
+            }
+        }
 
         // Map those to locals
-        var locals = new Dictionary<Register, LocalVariable>();
+        var locals = new Dictionary<Register, LocalVariable>(registers.Count);
         for (var i = 0; i < registers.Count; i++)
         {
             var register = registers[i];
@@ -30,7 +36,7 @@ public static class LocalVariables
         }
 
         // Replace registers with locals
-        foreach (var instruction in cfg.Instructions)
+        foreach (var instruction in instructions)
         {
             for (var i = 0; i < instruction.Operands.Count; i++)
             {
@@ -62,9 +68,9 @@ public static class LocalVariables
 
         // Return local names
         var retValIndex = 0;
-        for (var i = 0; i < cfg.Instructions.Count; i++)
+        for (var i = 0; i < instructions.Count; i++)
         {
-            var instruction = cfg.Instructions[i];
+            var instruction = instructions[i];
             if (instruction.OpCode != OpCode.Return || instruction.Operands.Count != 1) continue;
 
             var returnLocal = (LocalVariable)instruction.Sources[0];
@@ -147,16 +153,16 @@ public static class LocalVariables
         var cfg = method.ControlFlowGraph!;
         cfg.BuildUseDefLists();
 
-        for (var i = 0; i < method.Locals.Count; i++)
+        var activeLocals = new HashSet<object>();
+        foreach (var block in cfg.Blocks)
         {
-            var local = method.Locals[i];
-
-            if (cfg.Blocks.Any(b => b.Use.Contains(local) || b.Def.Contains(local)))
-                continue;
-
-            method.Locals.Remove(local);
-            i--;
+            foreach (var l in block.Use)
+                activeLocals.Add(l);
+            foreach (var l in block.Def)
+                activeLocals.Add(l);
         }
+
+        method.Locals.RemoveAll(l => !activeLocals.Contains(l));
     }
 
     private static List<Register> GetRegisters(Instruction instruction)
