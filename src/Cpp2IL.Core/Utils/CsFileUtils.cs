@@ -351,7 +351,14 @@ public static class CsFileUtils
             var isInterfaceMoveNext = method.Name == "MoveNext"
                 && method.Visibility == MethodAttributes.Private
                 && method.DeclaringType?.InterfaceContexts.Any(i => i.Name is "IEnumerator" || i.Name.StartsWith("IEnumerator`", StringComparison.Ordinal)) == true;
-            sb.Append(isInterfaceMoveNext ? "public" : GetAccessModifiers(method)).Append(' ');
+            var isLocalFunctionWithPrivateClosure = method.Name.Contains(">g__")
+                && method.Visibility != MethodAttributes.Private;
+            var vis = isInterfaceMoveNext
+                ? "public"
+                : isLocalFunctionWithPrivateClosure
+                    ? "private"
+                    : GetAccessModifiers(method);
+            sb.Append(vis).Append(' ');
         }
 
         if (parentVisibility is null)

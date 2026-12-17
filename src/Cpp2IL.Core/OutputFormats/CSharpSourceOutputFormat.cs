@@ -308,7 +308,10 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
 
     private static void WriteUsingStatements(IndentedTextWriter writer, HashSet<string> usings)
     {
-        var sortedUsings = usings.OrderBy(u => u, StringComparer.Ordinal).ToList();
+        var sortedUsings = usings
+            .Where(u => u != "UnityEngine.UIElements" && !u.StartsWith("UnityEngine.UIElements.", StringComparison.Ordinal))
+            .OrderBy(u => u, StringComparer.Ordinal)
+            .ToList();
         foreach (var ns in sortedUsings)
             writer.WriteLine($"using {ns};");
 
@@ -442,6 +445,10 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
             return "object";
 
         var formatted = CsFileUtils.GetTypeName(type);
+        if (type.Namespace == "UnityEngine.UIElements"
+            || (type.Namespace?.StartsWith("UnityEngine.UIElements.", StringComparison.Ordinal) == true))
+            return $"{type.Namespace}.{formatted}";
+
         if (usedNamespaces == null || type is GenericInstanceTypeAnalysisContext or WrappedTypeAnalysisContext)
             return formatted;
 
@@ -451,11 +458,6 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
 
         if (type.Name == "Debug" && type.Namespace is "UnityEngine" or "System.Diagnostics"
             && usedNamespaces.Contains("System.Diagnostics") && usedNamespaces.Contains("UnityEngine"))
-            return $"{type.Namespace}.{formatted}";
-
-        if (type.Namespace is "UnityEngine.UI" or "UnityEngine.UIElements"
-            && type.Name is "Slider" or "Button" or "Toggle" or "Image" or "Dropdown" or "Scrollbar" or "ScrollRect" or "Text"
-            && usedNamespaces.Contains("UnityEngine.UI") && usedNamespaces.Contains("UnityEngine.UIElements"))
             return $"{type.Namespace}.{formatted}";
 
         return formatted;
@@ -1213,7 +1215,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
 
                 var resolved = ResolveLocalName(lv);
                 if (string.IsNullOrEmpty(resolved)
-                    || resolved is "this" or "Il2CppType"
+                    || resolved is "this" or "this._this" or "Il2CppType"
                     || resolved.StartsWith("typeof(", StringComparison.Ordinal)
                     || resolved.StartsWith("methodof(", StringComparison.Ordinal)
                     || _sanitizedParamNames.Contains(resolved))
@@ -1740,7 +1742,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 return true;
             if (operand is MemoryOperand mem && mem.Base is LocalVariable baseLocal)
             {
-                var type = baseLocal.Type ?? (baseLocal.IsThis ? _method.DeclaringType : null);
+                var type = baseLocal.Type ?? (baseLocal.IsThis || (!_method.IsStatic && !_outerThisAliases.Contains(baseLocal.Name)) ? _method.DeclaringType : null);
                 if (type != null)
                 {
                     var field = FindFieldByOffset(type, mem.Addend);
@@ -3322,8 +3324,16 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
             TypeAnalysisContext? declaringType,
             string memberName,
             string? receiver,
-            bool isStatic)
+            bool isStatic,
+            MethodAnalysisContext? targetMethod = null)
         {
+            var genericSuffix = string.Empty;
+            if (targetMethod is ConcreteGenericMethodAnalysisContext concreteGeneric
+                && concreteGeneric.MethodGenericParameters.Count > 0)
+            {
+                genericSuffix = $"<{string.Join(", ", concreteGeneric.MethodGenericParameters.Select(FormatTypeName))}>";
+            }
+
             if (!isStatic && CsFileUtils.IsExplicitInterfaceMemberName(memberName))
             {
                 var lastDot = FindLastDotOutsideAngleBrackets(memberName);
@@ -3331,7 +3341,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 {
                     var ifaceName = memberName[..lastDot];
                     var shortMember = CsFileUtils.SanitizeIdentifier(memberName[(lastDot + 1)..]);
-                    return $"(({ifaceName}){receiver ?? "this"}).{shortMember}";
+                    return $"(({ifaceName}){receiver ?? "this"}).{shortMember}{genericSuffix}";
                 }
             }
 
@@ -3339,10 +3349,10 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
             if (isStatic)
             {
                 var declName = declaringType != null ? FormatTypeName(declaringType) : "?";
-                return $"{declName}.{safeMember}";
+                return $"{declName}.{safeMember}{genericSuffix}";
             }
 
-            return $"{receiver ?? "this"}.{safeMember}";
+            return $"{receiver ?? "this"}.{safeMember}{genericSuffix}";
         }
 
         private string FormatExplicitPropertyExpression(
@@ -3586,16 +3596,16 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
 
                 if (method.IsStatic)
                 {
-                    callExpr = FormatMemberCallExpression(method.DeclaringType, methodName, null, true);
+                    callExpr = FormatMemberCallExpression(method.DeclaringType, methodName, null, true, method);
                 }
                 else if (instruction.Operands.Count > firstParamSlot)
                 {
                     var receiver = FormatReceiverOperand(instruction.Operands[firstParamSlot], method.DeclaringType);
-                    callExpr = FormatMemberCallExpression(method.DeclaringType, methodName, receiver, false);
+                    callExpr = FormatMemberCallExpression(method.DeclaringType, methodName, receiver, false, method);
                 }
                 else
                 {
-                    callExpr = FormatMemberCallExpression(method.DeclaringType, methodName, "this", false);
+                    callExpr = FormatMemberCallExpression(method.DeclaringType, methodName, "this", false, method);
                 }
             }
             else if (target is Block blockTarget)
@@ -3632,14 +3642,14 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                             return; // suppress unpaired base..ctor() call
                     }
                     else if (candMethod.IsStatic)
-                        callExpr = FormatMemberCallExpression(candMethod.DeclaringType, candMethodName, null, true);
+                        callExpr = FormatMemberCallExpression(candMethod.DeclaringType, candMethodName, null, true, candMethod);
                     else if (instruction.Operands.Count > receiverIdx)
                     {
                         var receiver = FormatReceiverOperand(instruction.Operands[receiverIdx], candMethod.DeclaringType);
-                        callExpr = FormatMemberCallExpression(candMethod.DeclaringType, candMethodName, receiver, false);
+                        callExpr = FormatMemberCallExpression(candMethod.DeclaringType, candMethodName, receiver, false, candMethod);
                     }
                     else
-                        callExpr = FormatMemberCallExpression(candMethod.DeclaringType, candMethodName, "this", false);
+                        callExpr = FormatMemberCallExpression(candMethod.DeclaringType, candMethodName, "this", false, candMethod);
                 }
 
                 if (callExpr == null)
@@ -4472,7 +4482,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 return field.Field?.FieldType != null && !IsValueType(field.Field.FieldType);
             if (operand is MemoryOperand mem && mem.Base is LocalVariable baseLocal && mem.Index == null)
             {
-                var type = baseLocal.Type ?? (baseLocal.IsThis ? _method.DeclaringType : null);
+                var type = baseLocal.Type ?? (baseLocal.IsThis || (!_method.IsStatic && !_outerThisAliases.Contains(baseLocal.Name)) ? _method.DeclaringType : null);
                 if (type != null)
                 {
                     var resolved = FindFieldByOffset(type, (long)mem.Addend);
@@ -4507,7 +4517,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 return true;
             if (operand is MemoryOperand mem && mem.Base is LocalVariable baseLocal)
             {
-                var type = baseLocal.Type ?? (baseLocal.IsThis ? _method.DeclaringType : null);
+                var type = baseLocal.Type ?? (baseLocal.IsThis || (!_method.IsStatic && !_outerThisAliases.Contains(baseLocal.Name)) ? _method.DeclaringType : null);
                 if (type != null)
                 {
                     var field = FindFieldByOffset(type, mem.Addend);
@@ -4560,7 +4570,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
         {
             for (var current = type; current != null; current = current.BaseType)
             {
-                var field = current.Fields.FirstOrDefault(f => f.BackingData?.FieldOffset == offset);
+                var field = current.Fields.FirstOrDefault(f => !f.IsStatic && f.BackingData?.FieldOffset == offset);
                 if (field != null)
                     return field;
 
@@ -4571,18 +4581,12 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
             return null;
         }
 
-        /// <summary>
-        /// Finds the field whose layout range contains <paramref name="offset"/> (for when the offset
-        /// is not an exact field start but lands inside a struct/vector field, e.g. <c>this + 0x28</c>
-        /// falling at <c>this.worldPos.z</c> when <c>worldPos</c> is a Vector3 at 0x20). Returns the
-        /// enclosing field and the sub-offset from its start.
-        /// </summary>
         private static (FieldAnalysisContext field, long subOffset)? FindEnclosingField(TypeAnalysisContext? type, long offset)
         {
             for (var current = type; current != null; current = current.BaseType)
             {
                 var fields = current.Fields
-                    .Where(f => f.BackingData?.FieldOffset is { } fo && fo <= offset)
+                    .Where(f => !f.IsStatic && f.BackingData?.FieldOffset is { } fo && fo <= offset)
                     .OrderByDescending(f => f.BackingData!.FieldOffset)
                     .ToList();
                 if (fields.Count == 0)
@@ -4597,7 +4601,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 var fo = f.BackingData!.FieldOffset;
                 long extent;
                 var sibling = current.Fields
-                    .Where(s => s.BackingData?.FieldOffset is { } so && so > fo)
+                    .Where(s => !s.IsStatic && s.BackingData?.FieldOffset is { } so && so > fo)
                     .OrderBy(s => s.BackingData!.FieldOffset)
                     .FirstOrDefault();
                 if (sibling != null)
@@ -4696,7 +4700,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 double d => $"{d}",
                 bool b => b ? "true" : "false",
                 TypeAnalysisContext type => FormatTypeName(type),
-                MethodAnalysisContext method => FormatMemberCallExpression(method.DeclaringType, method.Name, null, true),
+                MethodAnalysisContext method => FormatMemberCallExpression(method.DeclaringType, method.Name, null, true, method),
                 MemoryOperand mem => FormatMemoryOperand(mem),
                 Instruction instr => $"@{instr.Index}",
                 Block block => $"Block_{block.ID}",
@@ -4863,9 +4867,11 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
             // Apply copy propagation aliases to get the root variable
             if (_copyAliases.TryGetValue(name, out var alias))
                 name = alias;
-            // Check if this local is a copy of 'this'
-            if (_thisAliases.Contains(name) || _outerThisAliases.Contains(name))
+            // Check if this local is a copy of 'this' or captured enclosing '_this'
+            if (_thisAliases.Contains(name))
                 return "this";
+            if (_outerThisAliases.Contains(name))
+                return "this._this";
             // Heuristic: if local's type matches the declaring type and we're in a non-static method, it's 'this'
             if (!_method.IsStatic && _method.DeclaringType != null && local.Type != null
                 && local.Type.FullName == _method.DeclaringType.FullName)
@@ -4884,10 +4890,9 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
 
         private string FormatFieldReference(FieldReference field)
         {
-            // Reading the captured outer instance (<>4__this) off a display class yields the
-            // enclosing 'this'. Collapse `<display>.<>4__this` to just `this`.
+            // Reading the captured outer instance (<>4__this) off a display class yields `this._this`.
             if (field.Field.Name == "<>4__this")
-                return "this";
+                return "this._this";
 
             var localName = ResolveLocalName(field.Local);
             if (field.Field.Name == "m_value" && field.Field.DeclaringType?.Namespace == "System"
@@ -5010,9 +5015,9 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 var field = FindFieldByOffset(local.Type, (long)mem.Addend);
                 if (field != null)
                 {
-                    // Reading <>4__this off a display class is the captured enclosing 'this'.
+                    // Reading <>4__this off a display class yields `this._this`.
                     if (field.Name == "<>4__this")
-                        return "this";
+                        return "this._this";
                     var baseName = ResolveLocalName(local);
                     if (baseName != "this" && !_method.IsStatic && _method.DeclaringType != null
                         && _method.DeclaringType.Fields.Any(f => f.Name == field.Name))
@@ -5047,7 +5052,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 if (field != null)
                 {
                     if (field.Name == "<>4__this")
-                        return "this";
+                        return "this._this";
                     var baseName = "this";
                     return $"{baseName}.{FormatFieldMemberName(field.Name, field.DeclaringType)}";
                 }
