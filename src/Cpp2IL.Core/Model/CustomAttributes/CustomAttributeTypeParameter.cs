@@ -1,3 +1,4 @@
+using System;
 using System.IO;
 using Cpp2IL.Core.Extensions;
 using Cpp2IL.Core.Model.Contexts;
@@ -58,12 +59,13 @@ public class CustomAttributeTypeParameter : BaseCustomAttributeTypeParameter
         if (TypeContext.Type is var typeEnum && typeEnum.IsIl2CppPrimitive())
             return $"typeof({LibCpp2ILUtils.GetTypeName(TypeContext.Type)})";
 
-        if (TypeContext is ReferencedTypeAnalysisContext)
+        if (!TypeContext.IsGenericInstance && TypeContext.GenericParameters.Count > 0)
         {
-            return $"typeof({TypeContext.GetCSharpSourceString()})";
+            var baseName = CsFileUtils.SanitizeTypeBaseName(TypeContext.Name, stripGenericArity: true);
+            var commas = new string(',', Math.Max(0, TypeContext.GenericParameters.Count - 1));
+            return $"typeof({baseName}<{commas}>)";
         }
 
-        //Basic class/struct
-        return $"typeof({TypeContext.Name})";
+        return $"typeof({CsFileUtils.GetTypeName(TypeContext)})";
     }
 }

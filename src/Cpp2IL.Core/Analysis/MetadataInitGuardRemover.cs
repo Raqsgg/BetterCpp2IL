@@ -14,6 +14,8 @@ public static class MetadataInitGuardRemover
 {
     private const string InitializeRuntimeMetadata = "il2cpp_codegen_initialize_runtime_metadata";
     private const string InitializeMethod = "il2cpp_codegen_initialize_method";
+    private const string InitializeRuntimeClassExport = "il2cpp_runtime_class_init_export";
+    private const string InitializeRuntimeClass = "il2cpp_runtime_class_init";
 
     public static void Run(MethodAnalysisContext method) => Run(method.ControlFlowGraph!);
 
@@ -63,6 +65,7 @@ public static class MetadataInitGuardRemover
 
         var sawInitCall = false;
         var sawFlagStore = false;
+        var sawRuntimeClassInit = false;
         var reconverges = false;
 
         var queue = new Queue<Block>();
@@ -85,14 +88,14 @@ public static class MetadataInitGuardRemover
             if (!region.Add(block))
                 continue;
 
-            if (!ClassifyBlock(block, ref sawInitCall, ref sawFlagStore))
+            if (!ClassifyBlock(block, ref sawInitCall, ref sawFlagStore, ref sawRuntimeClassInit))
                 return false;
 
             foreach (var successor in block.Successors)
                 queue.Enqueue(successor);
         }
 
-        if (!sawInitCall || !sawFlagStore || !reconverges)
+        if (!reconverges || (!(sawInitCall && sawFlagStore) && !sawRuntimeClassInit))
             return false;
 
         var collected = region;
@@ -110,7 +113,7 @@ public static class MetadataInitGuardRemover
     // A region block is acceptable only if every instruction is intra-region control flow, an init
     // call, the flag store, or otherwise side-effect-free (writes a local, not memory). A managed call
     // or any other store would have an effect we cannot silently drop, so it disqualifies the region.
-    private static bool ClassifyBlock(Block block, ref bool sawInitCall, ref bool sawFlagStore)
+    private static bool ClassifyBlock(Block block, ref bool sawInitCall, ref bool sawFlagStore, ref bool sawRuntimeClassInit)
     {
         foreach (var instruction in block.Instructions)
         {
@@ -120,10 +123,19 @@ public static class MetadataInitGuardRemover
                     break;
 
                 case OpCode.Call or OpCode.CallVoid:
-                    if (instruction.Operands is not [string name, ..] || name is not (InitializeRuntimeMetadata or InitializeMethod))
+                    if (instruction.Operands is not [string name, ..])
                         return false;
-                    sawInitCall = true;
-                    break;
+                    if (name is InitializeRuntimeMetadata or InitializeMethod)
+                    {
+                        sawInitCall = true;
+                        break;
+                    }
+                    if (name is InitializeRuntimeClassExport or InitializeRuntimeClass)
+                    {
+                        sawRuntimeClassInit = true;
+                        break;
+                    }
+                    return false;
 
                 case OpCode.Move when instruction.Operands is [MemoryOperand { IsConstant: true }, _]:
                     sawFlagStore = true;

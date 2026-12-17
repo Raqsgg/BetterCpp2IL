@@ -253,26 +253,43 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 var stringWriter = new StringWriter();
                 var writer = new IndentedTextWriter(stringWriter, "\t");
 
-                // Write using statements
-                WriteUsingStatements(writer, type);
+                var usedNamespaces = new HashSet<string>(StringComparer.Ordinal)
+                {
+                    "System",
+                    "System.Collections.Generic"
+                };
+                CollectNamespaces(type, usedNamespaces);
+
+                var bodyStringWriter = new StringWriter();
+                var baseIndent = string.IsNullOrEmpty(type.Namespace) ? 0 : 1;
+                var bodyWriter = new IndentedTextWriter(bodyStringWriter, "\t")
+                {
+                    Indent = baseIndent
+                };
+
+                WriteTypeBody(bodyWriter, type, usedNamespaces);
+
+                // Write using statements after the body is buffered so all referenced namespaces
+                // (attributes, generic arguments, and method-body types) are included.
+                WriteUsingStatements(writer, usedNamespaces);
 
                 // Namespace
                 if (!string.IsNullOrEmpty(type.Namespace))
                 {
                     writer.WriteLine($"namespace {type.Namespace}");
                     writer.WriteLine("{");
-                    writer.Indent++;
                 }
                 else
                 {
                     writer.WriteLine("// Type is in global namespace");
                 }
 
-                WriteTypeBody(writer, type);
+                writer.Flush();
+                bodyWriter.Flush();
+                stringWriter.Write(bodyStringWriter.ToString());
 
                 if (!string.IsNullOrEmpty(type.Namespace))
                 {
-                    writer.Indent--;
                     writer.WriteLine("}");
                 }
 
@@ -289,18 +306,9 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
         return ret;
     }
 
-    private static void WriteUsingStatements(IndentedTextWriter writer, TypeAnalysisContext type)
+    private static void WriteUsingStatements(IndentedTextWriter writer, HashSet<string> usings)
     {
-        var usings = new HashSet<string>();
-
-        // Collect namespaces from fields and method parameters
-        CollectNamespaces(type, usings);
-
-        // Always include common namespaces
-        usings.Add("System");
-        usings.Add("System.Collections.Generic");
-
-        var sortedUsings = usings.OrderBy(u => u).ToList();
+        var sortedUsings = usings.OrderBy(u => u, StringComparer.Ordinal).ToList();
         foreach (var ns in sortedUsings)
             writer.WriteLine($"using {ns};");
 
@@ -308,26 +316,119 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
             writer.WriteLine();
     }
 
+    private static void CollectTypeNamespaces(TypeAnalysisContext? type, HashSet<string> namespaces)
+    {
+        while (type != null)
+        {
+            if (type is RuntimeClassTypeAnalysisContext runtimeClass)
+            {
+                type = runtimeClass.RepresentedType;
+                continue;
+            }
+            if (type is WrappedTypeAnalysisContext wrapped)
+            {
+                type = wrapped.ElementType;
+                continue;
+            }
+            if (type is GenericInstanceTypeAnalysisContext genericInstance)
+            {
+                foreach (var arg in genericInstance.GenericArguments)
+                    CollectTypeNamespaces(arg, namespaces);
+                type = genericInstance.GenericType;
+                continue;
+            }
+
+            var ns = type.Namespace;
+            if (!string.IsNullOrEmpty(ns))
+                namespaces.Add(ns);
+
+            if (type.DeclaringType != null)
+                CollectTypeNamespaces(type.DeclaringType, namespaces);
+            break;
+        }
+    }
+
+    private static void CollectCustomAttributeNamespaces(HasCustomAttributes owner, HashSet<string> namespaces)
+    {
+        if (owner.CustomAttributes == null)
+        {
+            try
+            {
+                owner.AnalyzeCustomAttributeData();
+            }
+            catch
+            {
+                return;
+            }
+        }
+
+        if (owner.CustomAttributes == null)
+            return;
+
+        foreach (var attr in owner.CustomAttributes)
+        {
+            CollectTypeNamespaces(attr.Constructor.DeclaringType, namespaces);
+            foreach (var p in attr.ConstructorParameters)
+            {
+                if (p is Model.CustomAttributes.CustomAttributeTypeParameter tp)
+                    CollectTypeNamespaces(tp.TypeContext, namespaces);
+                else if (p is Model.CustomAttributes.CustomAttributeArrayParameter ap)
+                {
+                    foreach (var elem in ap.ArrayElements)
+                    {
+                        if (elem is Model.CustomAttributes.CustomAttributeTypeParameter etp)
+                            CollectTypeNamespaces(etp.TypeContext, namespaces);
+                    }
+                }
+            }
+            foreach (var f in attr.Fields)
+            {
+                if (f.Value is Model.CustomAttributes.CustomAttributeTypeParameter tp)
+                    CollectTypeNamespaces(tp.TypeContext, namespaces);
+            }
+            foreach (var prop in attr.Properties)
+            {
+                if (prop.Value is Model.CustomAttributes.CustomAttributeTypeParameter tp)
+                    CollectTypeNamespaces(tp.TypeContext, namespaces);
+            }
+        }
+    }
+
     private static void CollectNamespaces(TypeAnalysisContext type, HashSet<string> namespaces)
     {
+        CollectTypeNamespaces(type.BaseType, namespaces);
+        foreach (var iface in type.InterfaceContexts)
+            CollectTypeNamespaces(iface, namespaces);
+
+        CollectCustomAttributeNamespaces(type, namespaces);
+
         foreach (var field in type.Fields)
         {
-            var ns = field.FieldType.Namespace;
-            if (!string.IsNullOrEmpty(ns) && !ns.StartsWith("System"))
-                namespaces.Add(ns);
+            CollectTypeNamespaces(field.FieldType, namespaces);
+            CollectCustomAttributeNamespaces(field, namespaces);
+        }
+
+        foreach (var prop in type.Properties)
+        {
+            CollectTypeNamespaces(prop.PropertyType, namespaces);
+            CollectCustomAttributeNamespaces(prop, namespaces);
+        }
+
+        foreach (var evt in type.Events)
+        {
+            CollectTypeNamespaces(evt.EventType, namespaces);
+            CollectCustomAttributeNamespaces(evt, namespaces);
         }
 
         foreach (var method in type.Methods)
         {
-            var retNs = method.ReturnType?.Namespace;
-            if (!string.IsNullOrEmpty(retNs) && !retNs!.StartsWith("System") && retNs != "System")
-                namespaces.Add(retNs);
+            CollectTypeNamespaces(method.ReturnType, namespaces);
+            CollectCustomAttributeNamespaces(method, namespaces);
 
             foreach (var param in method.Parameters)
             {
-                var paramNs = param.ParameterType.Namespace;
-                if (!string.IsNullOrEmpty(paramNs) && !paramNs.StartsWith("System") && paramNs != "System")
-                    namespaces.Add(paramNs);
+                CollectTypeNamespaces(param.ParameterType, namespaces);
+                CollectCustomAttributeNamespaces(param, namespaces);
             }
         }
 
@@ -335,7 +436,32 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
             CollectNamespaces(nested, namespaces);
     }
 
-    private static void WriteTypeBody(IndentedTextWriter writer, TypeAnalysisContext type)
+    private static string QualifyTypeName(TypeAnalysisContext? type, HashSet<string>? usedNamespaces)
+    {
+        if (type == null)
+            return "object";
+
+        var formatted = CsFileUtils.GetTypeName(type);
+        if (usedNamespaces == null || type is GenericInstanceTypeAnalysisContext or WrappedTypeAnalysisContext)
+            return formatted;
+
+        if (type.Name == "Random" && type.Namespace is "UnityEngine" or "System"
+            && usedNamespaces.Contains("System") && usedNamespaces.Contains("UnityEngine"))
+            return $"{type.Namespace}.{formatted}";
+
+        if (type.Name == "Debug" && type.Namespace is "UnityEngine" or "System.Diagnostics"
+            && usedNamespaces.Contains("System.Diagnostics") && usedNamespaces.Contains("UnityEngine"))
+            return $"{type.Namespace}.{formatted}";
+
+        if (type.Namespace is "UnityEngine.UI" or "UnityEngine.UIElements"
+            && type.Name is "Slider" or "Button" or "Toggle" or "Image" or "Dropdown" or "Scrollbar" or "ScrollRect" or "Text"
+            && usedNamespaces.Contains("UnityEngine.UI") && usedNamespaces.Contains("UnityEngine.UIElements"))
+            return $"{type.Namespace}.{formatted}";
+
+        return formatted;
+    }
+
+    private static void WriteTypeBody(IndentedTextWriter writer, TypeAnalysisContext type, HashSet<string>? usedNamespaces = null)
     {
         // Custom attributes
         WriteCustomAttributes(writer, type);
@@ -357,24 +483,24 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
             // Nested types first
             foreach (var nested in type.NestedTypes.OrderBy(t => t.Name))
             {
-                WriteTypeBody(writer, nested);
+                WriteTypeBody(writer, nested, usedNamespaces);
                 writer.WriteLine();
             }
 
             // Fields
-            WriteFields(writer, type);
+            WriteFields(writer, type, usedNamespaces);
 
             // Properties
-            WriteProperties(writer, type);
+            var accessorMethods = WriteProperties(writer, type, usedNamespaces);
 
             // Events
             WriteEvents(writer, type);
 
             // Constructors
-            WriteConstructors(writer, type);
+            WriteConstructors(writer, type, usedNamespaces);
 
-            // Methods
-            WriteMethods(writer, type);
+            // Methods (skip accessors already emitted inside WriteProperties)
+            WriteMethods(writer, type, accessorMethods, usedNamespaces);
         }
 
         writer.Indent--;
@@ -387,7 +513,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
         for (var i = 0; i < enumValues.Count; i++)
         {
             var field = enumValues[i];
-            writer.Write(field.Name);
+            writer.Write(CsFileUtils.SanitizeIdentifier(field.Name));
             if (field.BackingData?.DefaultValue != null)
                 writer.Write($" = {field.BackingData.DefaultValue}");
             if (i < enumValues.Count - 1)
@@ -396,72 +522,147 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
         }
     }
 
-    private static void WriteFields(IndentedTextWriter writer, TypeAnalysisContext type)
+    private static string FormatFieldMemberName(string name, TypeAnalysisContext? declaringType)
     {
-        var isGen = IsGeneratedClosureType(type);
-
-        foreach (var field in type.Fields.Where(f => !f.IsStatic).OrderBy(f => f.Name))
-        {
-            WriteCustomAttributes(writer, field);
-            var keywords = CsFileUtils.GetKeyWordsForField(field);
-            var fname = isGen ? CleanClosureFieldName(field.Name, type) : field.Name;
-            writer.Write($"{keywords} {CsFileUtils.GetTypeName(field.FieldType)} {fname}");
-
-            if (field.BackingData?.DefaultValue is { } defaultValue)
-            {
-                writer.Write(" = ");
-                if (defaultValue is string s)
-                    writer.Write($"\"{EscapeString(s)}\"");
-                else if (defaultValue is char c)
-                    writer.Write($"'{c}'");
-                else
-                    writer.Write(defaultValue);
-            }
-
-            writer.WriteLine(";");
-        }
-
-        foreach (var field in type.Fields.Where(f => f.IsStatic).OrderBy(f => f.Name))
-        {
-            WriteCustomAttributes(writer, field);
-            var keywords = CsFileUtils.GetKeyWordsForField(field);
-            var fname = isGen ? CleanClosureFieldName(field.Name, type) : field.Name;
-            writer.Write($"{keywords} {CsFileUtils.GetTypeName(field.FieldType)} {fname}");
-
-            if (field.BackingData?.DefaultValue is { } defaultValue)
-            {
-                writer.Write(" = ");
-                if (defaultValue is string s)
-                    writer.Write($"\"{EscapeString(s)}\"");
-                else if (defaultValue is char c)
-                    writer.Write($"'{c}'");
-                else
-                    writer.Write(defaultValue);
-            }
-
-            writer.WriteLine(";");
-        }
+        var cleaned = CleanClosureFieldName(name, declaringType);
+        return CsFileUtils.SanitizeIdentifier(cleaned);
     }
 
-    private static void WriteProperties(IndentedTextWriter writer, TypeAnalysisContext type)
+    private static void WriteFieldDeclaration(IndentedTextWriter writer, FieldAnalysisContext field, TypeAnalysisContext type, HashSet<string>? usedNamespaces)
     {
+        WriteCustomAttributes(writer, field);
+        var keywords = CsFileUtils.GetKeyWordsForField(field);
+        var fname = FormatFieldMemberName(field.Name, type);
+        var typeName = QualifyTypeName(field.FieldType, usedNamespaces);
+        writer.Write($"{keywords} {typeName} {fname}");
+
+        if (field.BackingData?.DefaultValue is { } defaultValue)
+        {
+            writer.Write(" = ");
+            if (defaultValue is string s)
+                writer.Write($"\"{EscapeString(s)}\"");
+            else if (defaultValue is char c)
+                writer.Write($"'{EscapeChar(c)}'");
+            else if (defaultValue is bool b)
+                writer.Write(b ? "true" : "false");
+            else if (defaultValue is float f)
+                writer.Write(float.IsNaN(f) ? "float.NaN" : float.IsInfinity(f) ? (f > 0 ? "float.PositiveInfinity" : "float.NegativeInfinity") : f.ToString("R", CultureInfo.InvariantCulture) + "f");
+            else if (defaultValue is double d)
+                writer.Write(double.IsNaN(d) ? "double.NaN" : double.IsInfinity(d) ? (d > 0 ? "double.PositiveInfinity" : "double.NegativeInfinity") : d.ToString("R", CultureInfo.InvariantCulture));
+            else if (defaultValue is decimal m)
+                writer.Write(m.ToString(CultureInfo.InvariantCulture) + "m");
+            else
+                writer.Write(Convert.ToString(defaultValue, CultureInfo.InvariantCulture));
+        }
+
+        writer.WriteLine(";");
+    }
+
+    private static string EscapeChar(char c) => c switch
+    {
+        '\\' => "\\\\",
+        '\'' => "\\'",
+        '\0' => "\\0",
+        '\r' => "\\r",
+        '\n' => "\\n",
+        '\t' => "\\t",
+        _ => c.ToString()
+    };
+
+    private static void WriteFields(IndentedTextWriter writer, TypeAnalysisContext type, HashSet<string>? usedNamespaces = null)
+    {
+        foreach (var field in type.Fields.Where(f => !f.IsStatic).OrderBy(f => f.Name))
+            WriteFieldDeclaration(writer, field, type, usedNamespaces);
+
+        foreach (var field in type.Fields.Where(f => f.IsStatic).OrderBy(f => f.Name))
+            WriteFieldDeclaration(writer, field, type, usedNamespaces);
+    }
+
+    private static HashSet<MethodAnalysisContext> WriteProperties(IndentedTextWriter writer, TypeAnalysisContext type, HashSet<string>? usedNamespaces = null)
+    {
+        var accessorMethods = new HashSet<MethodAnalysisContext>();
+
         foreach (var prop in type.Properties.OrderBy(p => p.Name))
         {
             WriteCustomAttributes(writer, prop);
+            var isExplicit = !type.IsInterface && CsFileUtils.IsExplicitInterfaceMemberName(prop.Name);
             var keywords = CsFileUtils.GetKeyWordsForProperty(prop);
-            writer.Write($"{keywords} {CsFileUtils.GetTypeName(prop.PropertyType)} {prop.Name}");
-            writer.WriteLine();
+            var prefix = string.IsNullOrEmpty(keywords) ? string.Empty : keywords + " ";
+            var propTypeName = QualifyTypeName(prop.PropertyType, usedNamespaces);
+
+            var isIndexer = (prop.Getter?.Parameters.Count ?? 0) > 0 || (prop.Setter?.Parameters.Count ?? 0) > 1;
+            string memberDecl;
+            if (isIndexer)
+            {
+                var indexParams = prop.Getter != null
+                    ? prop.Getter.Parameters
+                    : prop.Setter!.Parameters.Take(prop.Setter.Parameters.Count - 1);
+                memberDecl = $"this[{string.Join(", ", indexParams)}]";
+            }
+            else
+            {
+                memberDecl = CsFileUtils.SanitizeIdentifier(prop.Name, allowExplicitInterface: true);
+            }
+
+            writer.WriteLine($"{prefix}{propTypeName} {memberDecl}");
             writer.WriteLine("{");
             writer.Indent++;
 
             if (prop.Getter != null)
-                writer.WriteLine("get; ");
+            {
+                accessorMethods.Add(prop.Getter);
+                WritePropertyAccessor(writer, type, prop, "get", prop.Getter, isExplicit, usedNamespaces);
+            }
+
             if (prop.Setter != null)
-                writer.WriteLine("set; ");
+            {
+                accessorMethods.Add(prop.Setter);
+                WritePropertyAccessor(writer, type, prop, "set", prop.Setter, isExplicit, usedNamespaces);
+            }
 
             writer.Indent--;
             writer.WriteLine("}");
         }
+
+        return accessorMethods;
+    }
+
+    private static void WritePropertyAccessor(
+        IndentedTextWriter writer,
+        TypeAnalysisContext type,
+        PropertyAnalysisContext prop,
+        string kind,
+        MethodAnalysisContext accessor,
+        bool isExplicit,
+        HashSet<string>? usedNamespaces)
+    {
+        WriteCustomAttributes(writer, accessor);
+        var modifier = !type.IsInterface && !isExplicit && accessor.Visibility != prop.Visibility
+            ? CsFileUtils.GetAccessModifiers(accessor) + " "
+            : string.Empty;
+
+        if (type.IsInterface || accessor.IsAbstract)
+        {
+            writer.WriteLine($"{modifier}{kind};");
+            System.Threading.Interlocked.Increment(ref _totalMethods);
+            return;
+        }
+
+        if (accessor.RawBytes.Length == 0)
+        {
+            writer.WriteLine($"{modifier}{kind} {{ throw new System.NotImplementedException(); }}");
+            System.Threading.Interlocked.Increment(ref _totalMethods);
+            return;
+        }
+
+        writer.Write($"{modifier}{kind}");
+        var generator = new MethodBodyGenerator(
+            accessor,
+            c => System.Threading.Interlocked.Add(ref _successfulMethods, c),
+            c => System.Threading.Interlocked.Add(ref _failedMethods, c),
+            usedNamespaces);
+        generator.GenerateBodyBlockOnly(writer);
+        System.Threading.Interlocked.Increment(ref _totalMethods);
     }
 
     private static void WriteEvents(IndentedTextWriter writer, TypeAnalysisContext type)
@@ -470,25 +671,40 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
         {
             WriteCustomAttributes(writer, evt);
             var keywords = CsFileUtils.GetKeyWordsForEvent(evt);
-            writer.WriteLine($"{keywords} {CsFileUtils.GetTypeName(evt.EventType)} {evt.Name};");
+            writer.WriteLine($"{keywords} {CsFileUtils.GetTypeName(evt.EventType)} {CsFileUtils.SanitizeIdentifier(evt.Name, allowExplicitInterface: true)};");
         }
     }
 
-    private static void WriteConstructors(IndentedTextWriter writer, TypeAnalysisContext type)
+    private static void WriteConstructors(IndentedTextWriter writer, TypeAnalysisContext type, HashSet<string>? usedNamespaces = null)
     {
         foreach (var ctor in type.Methods.Where(m => m.Name == ".ctor" || m.Name == ".cctor").OrderBy(m => m.Parameters.Count))
         {
-            var generator = new MethodBodyGenerator(ctor, c => System.Threading.Interlocked.Add(ref _successfulMethods, c), c => System.Threading.Interlocked.Add(ref _failedMethods, c));
+            var generator = new MethodBodyGenerator(
+                ctor,
+                c => System.Threading.Interlocked.Add(ref _successfulMethods, c),
+                c => System.Threading.Interlocked.Add(ref _failedMethods, c),
+                usedNamespaces);
             generator.GenerateBody(writer);
             System.Threading.Interlocked.Increment(ref _totalMethods);
         }
     }
 
-    private static void WriteMethods(IndentedTextWriter writer, TypeAnalysisContext type)
+    private static void WriteMethods(
+        IndentedTextWriter writer,
+        TypeAnalysisContext type,
+        HashSet<MethodAnalysisContext>? accessorMethods = null,
+        HashSet<string>? usedNamespaces = null)
     {
         foreach (var method in type.Methods.Where(m => m.Name != ".ctor" && m.Name != ".cctor").OrderBy(m => m.Name))
         {
-            var generator = new MethodBodyGenerator(method, c => System.Threading.Interlocked.Add(ref _successfulMethods, c), c => System.Threading.Interlocked.Add(ref _failedMethods, c));
+            if (accessorMethods != null && accessorMethods.Contains(method))
+                continue;
+
+            var generator = new MethodBodyGenerator(
+                method,
+                c => System.Threading.Interlocked.Add(ref _successfulMethods, c),
+                c => System.Threading.Interlocked.Add(ref _failedMethods, c),
+                usedNamespaces);
             generator.GenerateBody(writer);
             System.Threading.Interlocked.Increment(ref _totalMethods);
         }
@@ -742,6 +958,9 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
 
         private DominatorInfo? _dominatorInfo;
         private Dictionary<Block, NaturalLoop>? _loopsByHeader;
+        private readonly HashSet<string>? _usedNamespaces;
+        private readonly HashSet<string> _sanitizedParamNames = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _paramNameRemap = new(StringComparer.Ordinal);
 
         // Unity types whose methods should be rendered as clean C# calls rather than /* extern */.
         private static readonly HashSet<string> s_knownUnityTypes = new()
@@ -770,28 +989,85 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
             "Coroutine", "AsyncOperation",
         };
 
-        public MethodBodyGenerator(MethodAnalysisContext method, Action<int> onSuccess, Action<int> onFailure)
+        public MethodBodyGenerator(
+            MethodAnalysisContext method,
+            Action<int> onSuccess,
+            Action<int> onFailure,
+            HashSet<string>? usedNamespaces = null)
         {
             _method = method;
             _onSuccess = onSuccess;
             _onFailure = onFailure;
+            _usedNamespaces = usedNamespaces;
             _isDisplayClass = method.DeclaringType?.Fields.Any(f => f.Name == "<>4__this") == true;
+
+            for (var i = 0; i < method.Parameters.Count; i++)
+            {
+                var p = method.Parameters[i];
+                var raw = string.IsNullOrEmpty(p.ParameterName) ? $"unnamed_param_{i}" : p.ParameterName;
+                var safe = CsFileUtils.SanitizeIdentifier(raw);
+                _sanitizedParamNames.Add(safe);
+                if (raw != safe)
+                    _paramNameRemap[raw] = safe;
+            }
+
+            if (method.ParameterLocals != null)
+            {
+                foreach (var pl in method.ParameterLocals)
+                {
+                    if (pl.IsThis || string.IsNullOrEmpty(pl.Name))
+                        continue;
+                    var safe = CsFileUtils.SanitizeIdentifier(pl.Name);
+                    _sanitizedParamNames.Add(safe);
+                    if (pl.Name != safe)
+                        _paramNameRemap[pl.Name] = safe;
+                }
+            }
+
+            if (((IMethodInfoProvider)method).MethodSemantics == MethodSemantics.Setter)
+                _sanitizedParamNames.Add("value");
+        }
+
+        private void TrackNamespace(TypeAnalysisContext? type)
+        {
+            if (_usedNamespaces != null && type != null)
+                CollectTypeNamespaces(type, _usedNamespaces);
+        }
+
+        private string FormatTypeName(TypeAnalysisContext? type)
+        {
+            TrackNamespace(type);
+            return QualifyTypeName(type, _usedNamespaces);
         }
 
         public void GenerateBody(IndentedTextWriter writer)
         {
             CsFileUtils.WriteCustomAttributeStrings(_method, writer, true, true);
 
-            var keywords = CsFileUtils.GetKeyWordsForMethod(_method);
-
-            if (_method.Name is ".ctor" or ".cctor")
-                writer.Write($"{keywords} {CsFileUtils.GetTypeName(_method.DeclaringType!)}");
-             else
-                writer.Write($"{keywords} {CsFileUtils.GetTypeName(_method.ReturnType)} {_method.Name}");
-
-            writer.Write('(');
-            writer.Write(CsFileUtils.GetMethodParameterString(_method));
-            writer.Write(')');
+            if (_method.Name == ".cctor")
+            {
+                writer.Write($"static {CsFileUtils.GetConstructorTypeName(_method.DeclaringType!)}()");
+            }
+            else if (_method.Name == ".ctor")
+            {
+                var keywords = CsFileUtils.GetKeyWordsForMethod(_method);
+                var prefix = string.IsNullOrEmpty(keywords) ? string.Empty : keywords + " ";
+                writer.Write($"{prefix}{CsFileUtils.GetConstructorTypeName(_method.DeclaringType!)}");
+                writer.Write('(');
+                writer.Write(CsFileUtils.GetMethodParameterString(_method));
+                writer.Write(')');
+            }
+            else
+            {
+                var keywords = CsFileUtils.GetKeyWordsForMethod(_method);
+                var prefix = string.IsNullOrEmpty(keywords) ? string.Empty : keywords + " ";
+                var retType = FormatTypeName(_method.ReturnType);
+                var methodName = CsFileUtils.SanitizeIdentifier(_method.Name, allowExplicitInterface: true);
+                writer.Write($"{prefix}{retType} {methodName}");
+                writer.Write('(');
+                writer.Write(CsFileUtils.GetMethodParameterString(_method));
+                writer.Write(')');
+            }
 
             if (_method.IsAbstract || _method.RawBytes.Length == 0)
             {
@@ -800,6 +1076,12 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 return;
             }
 
+            GenerateBodyBlockOnly(writer);
+            writer.WriteLine();
+        }
+
+        public void GenerateBodyBlockOnly(IndentedTextWriter writer)
+        {
             writer.WriteLine();
             writer.WriteLine("{");
             writer.Indent++;
@@ -823,7 +1105,6 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
 
             writer.Indent--;
             writer.WriteLine("}");
-            writer.WriteLine();
         }
 
         internal void GenerateFromIsil(IndentedTextWriter writer)
@@ -862,7 +1143,272 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
             // the assignment lives in a different (predecessor) block.
             ComputeReturnValueFlow(cfg);
 
-            GenerateBlock(writer, cfg.EntryBlock, visitedBlocks, ref indentLevel);
+            var bodySw = new StringWriter();
+            var bodyWriter = new IndentedTextWriter(bodySw, "\t") { Indent = 0 };
+            GenerateBlock(bodyWriter, cfg.EntryBlock, visitedBlocks, ref indentLevel);
+            bodyWriter.Flush();
+
+            var bodyText = bodySw.ToString();
+            EmitLocalVariableDeclarations(writer, cfg, bodyText);
+
+            if (!string.IsNullOrEmpty(bodyText))
+            {
+                using var reader = new StringReader(bodyText);
+                string? line;
+                while ((line = reader.ReadLine()) != null)
+                    writer.WriteLine(line);
+            }
+        }
+
+        private void EmitLocalVariableDeclarations(IndentedTextWriter writer, ISILControlFlowGraph cfg, string bodyText)
+        {
+            var localDecls = CollectLocalDeclarationMetadata(cfg);
+            if (localDecls.Count == 0)
+                return;
+
+            var usedIdents = CollectUsedStandaloneIdentifiers(bodyText, out var orderedIdents);
+            var emittedAny = false;
+
+            foreach (var ident in orderedIdents)
+            {
+                if (!usedIdents.Contains(ident) || _sanitizedParamNames.Contains(ident))
+                    continue;
+                if (!localDecls.TryGetValue(ident, out var info))
+                    continue;
+
+                if (info.IsBool)
+                {
+                    writer.WriteLine($"bool {ident} = false;");
+                }
+                else if (IsUsableLocalType(info.Type))
+                {
+                    var typeName = FormatTypeName(info.Type);
+                    writer.WriteLine($"{typeName} {ident} = default;");
+                }
+                else
+                {
+                    writer.WriteLine($"object {ident} = default;");
+                }
+
+                emittedAny = true;
+            }
+
+            if (emittedAny)
+                writer.WriteLine();
+        }
+
+        private Dictionary<string, (TypeAnalysisContext? Type, bool IsBool)> CollectLocalDeclarationMetadata(ISILControlFlowGraph cfg)
+        {
+            var map = new Dictionary<string, (TypeAnalysisContext? Type, bool IsBool)>(StringComparer.Ordinal);
+
+            void Consider(LocalVariable? lv)
+            {
+                if (lv == null || lv.IsThis || lv.IsMethodInfo
+                    || lv.Name is "Il2CppMethodInfo" or "methodInfo"
+                    || lv.Type is RuntimeClassTypeAnalysisContext or RuntimeMethodInfoAnalysisContext)
+                    return;
+
+                if (_thisAliases.Contains(lv.Name) || _outerThisAliases.Contains(lv.Name))
+                    return;
+
+                var resolved = ResolveLocalName(lv);
+                if (string.IsNullOrEmpty(resolved)
+                    || resolved is "this" or "Il2CppType"
+                    || resolved.StartsWith("typeof(", StringComparison.Ordinal)
+                    || resolved.StartsWith("methodof(", StringComparison.Ordinal)
+                    || _sanitizedParamNames.Contains(resolved))
+                    return;
+
+                var candidateType = UnwrapLocalType(lv.Type);
+                var isBool = (_booleanLocals != null && _booleanLocals.Contains(lv))
+                    || (candidateType is { Namespace: "System", Name: "Boolean" });
+
+                if (!map.TryGetValue(resolved, out var existing))
+                {
+                    map[resolved] = (candidateType, isBool);
+                }
+                else
+                {
+                    var mergedType = existing.Type ?? candidateType;
+                    var mergedBool = existing.IsBool || isBool;
+                    map[resolved] = (mergedType, mergedBool);
+                }
+            }
+
+            foreach (var block in cfg.Blocks)
+            {
+                foreach (var instr in block.Instructions)
+                {
+                    foreach (var op in instr.Operands)
+                    {
+                        switch (op)
+                        {
+                            case LocalVariable lv:
+                                Consider(lv);
+                                break;
+                            case FieldReference fr:
+                                Consider(fr.Local);
+                                break;
+                            case MemoryOperand { Base: LocalVariable mb }:
+                                Consider(mb);
+                                break;
+                        }
+                    }
+                    if (instr.Destination is LocalVariable destLv)
+                        Consider(destLv);
+                    if (instr.Destination is MemoryOperand { Base: LocalVariable destBase })
+                        Consider(destBase);
+                }
+            }
+
+            if (_method.ReturnType is not { Namespace: "System", Name: "Void" } && !map.ContainsKey("returnValue"))
+            {
+                var retType = UnwrapLocalType(_method.ReturnType);
+                var isBool = retType is { Namespace: "System", Name: "Boolean" };
+                map["returnValue"] = (retType, isBool);
+            }
+
+            return map;
+        }
+
+        private static TypeAnalysisContext? UnwrapLocalType(TypeAnalysisContext? type)
+        {
+            if (type is ByRefTypeAnalysisContext byRef)
+                type = byRef.ElementType;
+            if (type is PointerTypeAnalysisContext or null)
+                return type;
+            if (type is { Namespace: "System", Name: "Void" })
+                return null;
+            return type;
+        }
+
+        private bool IsUsableLocalType(TypeAnalysisContext? type)
+        {
+            if (type == null || type is { Namespace: "System", Name: "Void" })
+                return false;
+
+            if (type is PointerTypeAnalysisContext)
+                return false;
+
+            if (type is WrappedTypeAnalysisContext wrapped)
+                return IsUsableLocalType(wrapped.ElementType);
+
+            if (type is GenericParameterTypeAnalysisContext gp)
+            {
+                return (_method.GenericParameters.Any(p => p.Name == gp.Name))
+                    || (_method.DeclaringType?.GenericParameters.Any(p => p.Name == gp.Name) == true);
+            }
+
+            if (type is GenericInstanceTypeAnalysisContext gi)
+                return gi.GenericArguments.All(IsUsableLocalType);
+
+            return true;
+        }
+
+        private static HashSet<string> CollectUsedStandaloneIdentifiers(string code, out List<string> ordered)
+        {
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            ordered = new List<string>();
+            var n = code.Length;
+            var i = 0;
+
+            while (i < n)
+            {
+                var c = code[i];
+
+                // Skip line comments
+                if (c == '/' && i + 1 < n && code[i + 1] == '/')
+                {
+                    i += 2;
+                    while (i < n && code[i] != '\n')
+                        i++;
+                    continue;
+                }
+
+                // Skip block comments
+                if (c == '/' && i + 1 < n && code[i + 1] == '*')
+                {
+                    i += 2;
+                    while (i + 1 < n && !(code[i] == '*' && code[i + 1] == '/'))
+                        i++;
+                    i = Math.Min(n, i + 2);
+                    continue;
+                }
+
+                // Skip string literals
+                if (c == '"')
+                {
+                    i++;
+                    while (i < n)
+                    {
+                        if (code[i] == '\\')
+                            i += 2;
+                        else if (code[i] == '"')
+                        {
+                            i++;
+                            break;
+                        }
+                        else
+                            i++;
+                    }
+                    continue;
+                }
+
+                // Skip char literals
+                if (c == '\'')
+                {
+                    i++;
+                    while (i < n)
+                    {
+                        if (code[i] == '\\')
+                            i += 2;
+                        else if (code[i] == '\'')
+                        {
+                            i++;
+                            break;
+                        }
+                        else
+                            i++;
+                    }
+                    continue;
+                }
+
+                if (c == '@' && i + 1 < n && (char.IsLetter(code[i + 1]) || code[i + 1] == '_'))
+                {
+                    var prevIsDot = i > 0 && code[i - 1] == '.';
+                    var start = i;
+                    i += 2;
+                    while (i < n && (char.IsLetterOrDigit(code[i]) || code[i] == '_'))
+                        i++;
+                    if (!prevIsDot)
+                    {
+                        var ident = code[start..i];
+                        if (seen.Add(ident))
+                            ordered.Add(ident);
+                    }
+                    continue;
+                }
+
+                if (char.IsLetter(c) || c == '_')
+                {
+                    var prevIsDot = i > 0 && code[i - 1] == '.';
+                    var start = i;
+                    i++;
+                    while (i < n && (char.IsLetterOrDigit(code[i]) || code[i] == '_'))
+                        i++;
+                    if (!prevIsDot)
+                    {
+                        var ident = code[start..i];
+                        if (seen.Add(ident))
+                            ordered.Add(ident);
+                    }
+                    continue;
+                }
+
+                i++;
+            }
+
+            return seen;
         }
 
         private void DetectUnityNullCheckPatterns(ISILControlFlowGraph cfg)
@@ -2421,8 +2967,35 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 if (instr.Operands.Count < 3)
                     continue;
 
-                var left = FormatOperand(instr.Operands[1]);
-                var right = FormatOperand(instr.Operands[2]);
+                if (instr.OpCode is OpCode.CheckEqual or OpCode.CheckNotEqual)
+                {
+                    object? boolOp = null;
+                    object? zeroOp = null;
+                    if (IsBooleanOperand(instr.Operands[1]) && IsBooleanZero(instr.Operands[2]))
+                    {
+                        boolOp = instr.Operands[1];
+                        zeroOp = instr.Operands[2];
+                    }
+                    else if (IsBooleanOperand(instr.Operands[2]) && IsBooleanZero(instr.Operands[1]))
+                    {
+                        boolOp = instr.Operands[2];
+                        zeroOp = instr.Operands[1];
+                    }
+
+                    if (boolOp != null)
+                    {
+                        var boolVal = GetBooleanZeroValue(zeroOp!);
+                        var fieldExpr = FormatOperand(boolOp);
+
+                        if (instr.OpCode == OpCode.CheckEqual)
+                            return boolVal ? $"!{fieldExpr}" : fieldExpr;
+                        else
+                            return boolVal ? fieldExpr : $"!{fieldExpr}";
+                    }
+                }
+
+                var left = FormatExprOperand(instr.Operands[1]);
+                var right = FormatExprOperand(instr.Operands[2]);
 
                 // Unity null-check pattern negation
                 if (instr.Operands[1] is LocalVariable checkLocal && _nullCheckFlags.Contains(FormatLocalName(checkLocal))
@@ -2531,8 +3104,8 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                     }
                 }
 
-                var left = FormatOperand(instr.Operands[1]);
-                var right = FormatOperand(instr.Operands[2]);
+                var left = FormatExprOperand(instr.Operands[1]);
+                var right = FormatExprOperand(instr.Operands[2]);
 
                 // Unity null-check pattern: flag == 0 -> receiver != null, flag != 0 -> receiver == null
                 if (instr.Operands[1] is LocalVariable checkLocal && _nullCheckFlags.Contains(FormatLocalName(checkLocal))
@@ -2657,9 +3230,6 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
 
         private void WriteMove(IndentedTextWriter writer, Instruction instruction, string indent)
         {
-            var dest = FormatOperand(instruction.Operands[0]);
-            var src = FormatOperand(instruction.Operands[1]);
-
             // Suppress copying native MethodInfo* register boilerplate into temps.
             if (instruction.Operands[0] is LocalVariable destMethodInfo && destMethodInfo.IsMethodInfo)
                 return;
@@ -2667,14 +3237,26 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 && (srcMethodInfo.IsMethodInfo || srcMethodInfo.Name is "methodInfo" or "Il2CppMethodInfo"))
                 return;
 
-            // Skip no-op self-assignments (e.g. `this = this;`, `x = x;`) - these are IL2CPP
-            // register-allocation artifacts with no semantic effect.
-            if (dest == src)
-                return;
-
             // Suppress IL2CPP class metadata assignment: typeof(T) = receiver (classLocal assignment)
             if (instruction.Operands[0] is LocalVariable destLocal
                 && destLocal.Type is RuntimeClassTypeAnalysisContext)
+                return;
+
+            var dest = FormatOperand(instruction.Operands[0]);
+            var src = FormatRValueOperand(instruction.Operands[1]);
+
+            // Unresolved memory operand or constant address store on LHS can never be valid C#
+            if (instruction.Operands[0] is MemoryOperand lhsMem && (lhsMem.IsConstant || dest.StartsWith("/* [", StringComparison.Ordinal)))
+            {
+                var rawMem = lhsMem.IsConstant ? $"[0x{lhsMem.Addend:X}]" : dest;
+                writer.Write(indent);
+                writer.WriteLine($"// unresolved-store: {rawMem} = {src};");
+                return;
+            }
+
+            // Skip no-op self-assignments (e.g. `this = this;`, `x = x;`) - these are IL2CPP
+            // register-allocation artifacts with no semantic effect.
+            if (dest == src)
                 return;
 
             // Boolean assignment: field = 0 -> field = false, any non-zero -> field = true
@@ -2726,6 +3308,100 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
             };
         }
 
+        private string FormatReceiverOperand(object operand, TypeAnalysisContext? declaringType)
+        {
+            var receiver = FormatOperand(operand);
+            if (IsConstantReceiver(receiver))
+                return "this";
+            if (receiver.StartsWith("/* [", StringComparison.Ordinal) && declaringType != null)
+                return $"default({FormatTypeName(declaringType)}) {receiver}";
+            return receiver;
+        }
+
+        private string FormatMemberCallExpression(
+            TypeAnalysisContext? declaringType,
+            string memberName,
+            string? receiver,
+            bool isStatic)
+        {
+            if (!isStatic && CsFileUtils.IsExplicitInterfaceMemberName(memberName))
+            {
+                var lastDot = FindLastDotOutsideAngleBrackets(memberName);
+                if (lastDot > 0 && lastDot < memberName.Length - 1)
+                {
+                    var ifaceName = memberName[..lastDot];
+                    var shortMember = CsFileUtils.SanitizeIdentifier(memberName[(lastDot + 1)..]);
+                    return $"(({ifaceName}){receiver ?? "this"}).{shortMember}";
+                }
+            }
+
+            var safeMember = CsFileUtils.SanitizeIdentifier(memberName);
+            if (isStatic)
+            {
+                var declName = declaringType != null ? FormatTypeName(declaringType) : "?";
+                return $"{declName}.{safeMember}";
+            }
+
+            return $"{receiver ?? "this"}.{safeMember}";
+        }
+
+        private string FormatExplicitPropertyExpression(
+            TypeAnalysisContext? declaringType,
+            string methodName,
+            string? receiver,
+            bool isStatic,
+            string accessorPrefix)
+        {
+            if (isStatic)
+            {
+                var idx = methodName.IndexOf('_');
+                var propName = idx >= 0 ? methodName[(idx + 1)..] : methodName;
+                var declName = declaringType != null ? FormatTypeName(declaringType) : "?";
+                return $"{declName}.{CsFileUtils.SanitizeIdentifier(propName)}";
+            }
+
+            if (CsFileUtils.IsExplicitInterfaceMemberName(methodName))
+            {
+                var lastDot = FindLastDotOutsideAngleBrackets(methodName);
+                if (lastDot > 0)
+                {
+                    var ifaceName = methodName[..lastDot];
+                    var rawAccessor = methodName[(lastDot + 1)..];
+                    var propName = rawAccessor.StartsWith(accessorPrefix, StringComparison.Ordinal)
+                        ? rawAccessor[accessorPrefix.Length..]
+                        : rawAccessor;
+                    return $"(({ifaceName}){receiver ?? "this"}).{CsFileUtils.SanitizeIdentifier(propName)}";
+                }
+            }
+
+            var shortProp = methodName.StartsWith(accessorPrefix, StringComparison.Ordinal)
+                ? methodName[accessorPrefix.Length..]
+                : methodName[(methodName.IndexOf('_') + 1)..];
+            return $"{receiver ?? "this"}.{CsFileUtils.SanitizeIdentifier(shortProp)}";
+        }
+
+        private static int FindLastDotOutsideAngleBrackets(string name)
+        {
+            var angleDepth = 0;
+            var lastDot = -1;
+            for (var i = 0; i < name.Length; i++)
+            {
+                var c = name[i];
+                if (c == '<')
+                    angleDepth++;
+                else if (c == '>' && angleDepth > 0)
+                    angleDepth--;
+                else if (c == '.' && angleDepth == 0)
+                    lastDot = i;
+            }
+            return lastDot;
+        }
+
+        private static bool IsMethodInfoOperand(object operand)
+            => operand is LocalVariable lv && (lv.IsMethodInfo
+                || lv.Type is RuntimeMethodInfoAnalysisContext
+                || lv.Name is "methodInfo" or "Il2CppMethodInfo");
+
         private void WriteCall(IndentedTextWriter writer, Instruction instruction, string indent)
         {
             if (instruction.Operands.Count < 1)
@@ -2741,8 +3417,9 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
             {
                 resolvedTarget = method;
                 isStaticCall = method.IsStatic;
+                TrackNamespace(method.DeclaringType);
                 var methodName = method.Name;
-                var typeName = method.DeclaringType?.Name ?? "";
+                var typeName = method.DeclaringType != null ? FormatTypeName(method.DeclaringType) : "";
 
                 if (methodName == ".ctor")
                 {
@@ -2770,14 +3447,13 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                     var semantics = ((IMethodInfoProvider)method).MethodSemantics;
                     if (semantics == MethodSemantics.Getter)
                     {
-                        var receiver = FormatOperand(instruction.Operands[firstParamSlot]);
-                        if (IsConstantReceiver(receiver)) receiver = "this";
-                        var propName = methodName[(methodName.IndexOf('_') + 1)..];
+                        var receiver = FormatReceiverOperand(instruction.Operands[firstParamSlot], method.DeclaringType);
                         if (instruction.OpCode == OpCode.Call)
                         {
                             var dest = FormatOperand(instruction.Operands[1]);
+                            var propExpr = FormatExplicitPropertyExpression(method.DeclaringType, methodName, receiver, false, "get_");
                             writer.Write(indent);
-                            writer.WriteLine($"{dest} = {receiver}.{propName};");
+                            writer.WriteLine($"{dest} = {propExpr};");
                         }
                         return;
                     }
@@ -2785,25 +3461,23 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                     // Property setter: set_Foo(value) → .Foo = value
                     if (semantics == MethodSemantics.Setter)
                     {
-                        var receiver = FormatOperand(instruction.Operands[firstParamSlot]);
-                        if (IsConstantReceiver(receiver)) receiver = "this";
-                        var propName = methodName[(methodName.IndexOf('_') + 1)..];
+                        var receiver = FormatReceiverOperand(instruction.Operands[firstParamSlot], method.DeclaringType);
+                        var propExpr = FormatExplicitPropertyExpression(method.DeclaringType, methodName, receiver, false, "set_");
                         var value = instruction.Operands.Count > firstParamSlot + 1
-                            ? FormatOperand(instruction.Operands[firstParamSlot + 1])
+                            ? FormatRValueOperand(instruction.Operands[firstParamSlot + 1])
                             : "null";
                         writer.Write(indent);
-                        writer.WriteLine($"{receiver}.{propName} = {value};");
+                        writer.WriteLine($"{propExpr} = {value};");
                         return;
                     }
 
                     // Event add/remove: add_Event(handler) → += handler / remove_Event(handler) → -= handler
                     if (semantics == MethodSemantics.AddOn)
                     {
-                        var receiver = FormatOperand(instruction.Operands[firstParamSlot]);
-                        if (IsConstantReceiver(receiver)) receiver = "this";
+                        var receiver = FormatReceiverOperand(instruction.Operands[firstParamSlot], method.DeclaringType);
                         var eventName = methodName[(methodName.IndexOf('_') + 1)..];
                         var handler = instruction.Operands.Count > firstParamSlot + 1
-                            ? FormatOperand(instruction.Operands[firstParamSlot + 1])
+                            ? FormatRValueOperand(instruction.Operands[firstParamSlot + 1])
                             : "null";
                         writer.Write(indent);
                         writer.WriteLine($"{receiver}.{eventName} += {handler};");
@@ -2811,11 +3485,10 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                     }
                     if (semantics == MethodSemantics.RemoveOn)
                     {
-                        var receiver = FormatOperand(instruction.Operands[firstParamSlot]);
-                        if (IsConstantReceiver(receiver)) receiver = "this";
+                        var receiver = FormatReceiverOperand(instruction.Operands[firstParamSlot], method.DeclaringType);
                         var eventName = methodName[(methodName.IndexOf('_') + 1)..];
                         var handler = instruction.Operands.Count > firstParamSlot + 1
-                            ? FormatOperand(instruction.Operands[firstParamSlot + 1])
+                            ? FormatRValueOperand(instruction.Operands[firstParamSlot + 1])
                             : "null";
                         writer.Write(indent);
                         writer.WriteLine($"{receiver}.{eventName} -= {handler};");
@@ -2829,23 +3502,23 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                     var semantics = ((IMethodInfoProvider)method).MethodSemantics;
                     if (semantics == MethodSemantics.Getter)
                     {
-                        var propName = methodName[(methodName.IndexOf('_') + 1)..];
                         if (instruction.OpCode == OpCode.Call)
                         {
                             var dest = FormatOperand(instruction.Operands[1]);
+                            var propExpr = FormatExplicitPropertyExpression(method.DeclaringType, methodName, null, true, "get_");
                             writer.Write(indent);
-                            writer.WriteLine($"{dest} = {typeName}.{propName};");
+                            writer.WriteLine($"{dest} = {propExpr};");
                         }
                         return;
                     }
                     if (semantics == MethodSemantics.Setter)
                     {
-                        var propName = methodName[(methodName.IndexOf('_') + 1)..];
+                        var propExpr = FormatExplicitPropertyExpression(method.DeclaringType, methodName, null, true, "set_");
                         var value = instruction.Operands.Count > firstParamSlot
-                            ? FormatOperand(instruction.Operands[firstParamSlot])
+                            ? FormatRValueOperand(instruction.Operands[firstParamSlot])
                             : "null";
                         writer.Write(indent);
-                        writer.WriteLine($"{typeName}.{propName} = {value};");
+                        writer.WriteLine($"{propExpr} = {value};");
                         return;
                     }
                 }
@@ -2858,12 +3531,9 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                     {
                         var leftOp = instruction.Operands[argsStart];
                         var rightOp = instruction.Operands[argsStart + 1];
-                        var left = FormatOperand(leftOp);
-                        var right = FormatOperand(rightOp);
+                        var left = FormatExprOperand(leftOp);
+                        var right = FormatExprOperand(rightOp);
 
-                        // Constant folding for comparison operators, and identity folding
-                        // (x == x, x != x, ...). IL2CPP lowers `this == null` style null-checks
-                        // and boolean guards into op_Equality/op_Inequality on constants.
                         if (instruction.OpCode == OpCode.Call && s_comparisonOps.Contains(op)
                             && ((IsIntConstant(leftOp) && IsIntConstant(rightOp))
                                 || (leftOp is LocalVariable la && rightOp is LocalVariable ra && la.Name == ra.Name)))
@@ -2898,7 +3568,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                     var argsStart = firstParamSlot;
                     if (instruction.Operands.Count > argsStart)
                     {
-                        var operand = FormatOperand(instruction.Operands[argsStart]);
+                        var operand = FormatExprOperand(instruction.Operands[argsStart]);
                         if (instruction.OpCode == OpCode.Call)
                         {
                             var dest = FormatOperand(instruction.Operands[1]);
@@ -2915,20 +3585,18 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 }
 
                 if (method.IsStatic)
-                    callExpr = $"{typeName}.{methodName}";
+                {
+                    callExpr = FormatMemberCallExpression(method.DeclaringType, methodName, null, true);
+                }
                 else if (instruction.Operands.Count > firstParamSlot)
                 {
-                    var receiver = FormatOperand(instruction.Operands[firstParamSlot]);
-                    // When receiver is a literal/constant (0, 1, null, hex), IL2CPP lost track of the
-                    // object - it should be 'this' (or a copy of it). A numeric literal can never be a
-                    // valid C# method receiver.
-                    if (IsConstantReceiver(receiver))
-                        callExpr = $"this.{methodName}";
-                    else
-                        callExpr = $"{receiver}.{methodName}";
+                    var receiver = FormatReceiverOperand(instruction.Operands[firstParamSlot], method.DeclaringType);
+                    callExpr = FormatMemberCallExpression(method.DeclaringType, methodName, receiver, false);
                 }
                 else
-                    callExpr = $"this.{methodName}";
+                {
+                    callExpr = FormatMemberCallExpression(method.DeclaringType, methodName, "this", false);
+                }
             }
             else if (target is Block blockTarget)
             {
@@ -2952,23 +3620,26 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
 
                     resolvedTarget = candMethod;
                     isStaticCall = candMethod.IsStatic;
-                    var candTypeName = candMethod.DeclaringType?.Name ?? "?";
+                    TrackNamespace(candMethod.DeclaringType);
+                    var candTypeName = candMethod.DeclaringType != null ? FormatTypeName(candMethod.DeclaringType) : "?";
                     var candMethodName = candMethod.Name;
 
-                    if (candMethodName == ".ctor" && _pairedNewobjByCtorIndex.ContainsKey(instruction.Index))
-                        callExpr = $"__CTOR__{candTypeName}";
+                    if (candMethodName == ".ctor")
+                    {
+                        if (_pairedNewobjByCtorIndex.ContainsKey(instruction.Index))
+                            callExpr = $"__CTOR__{candTypeName}";
+                        else
+                            return; // suppress unpaired base..ctor() call
+                    }
                     else if (candMethod.IsStatic)
-                        callExpr = $"{candTypeName}.{candMethodName}";
+                        callExpr = FormatMemberCallExpression(candMethod.DeclaringType, candMethodName, null, true);
                     else if (instruction.Operands.Count > receiverIdx)
                     {
-                        var receiver = FormatOperand(instruction.Operands[receiverIdx]);
-                        if (IsConstantReceiver(receiver))
-                            callExpr = $"this.{candMethodName}";
-                        else
-                            callExpr = $"{receiver}.{candMethodName}";
+                        var receiver = FormatReceiverOperand(instruction.Operands[receiverIdx], candMethod.DeclaringType);
+                        callExpr = FormatMemberCallExpression(candMethod.DeclaringType, candMethodName, receiver, false);
                     }
                     else
-                        callExpr = $"this.{candMethodName}";
+                        callExpr = FormatMemberCallExpression(candMethod.DeclaringType, candMethodName, "this", false);
                 }
 
                 if (callExpr == null)
@@ -3176,6 +3847,24 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 return;
             }
 
+            // Unresolved native call: comment CallVoid or emit typed `default /* ... */` for Call
+            if (callExpr != null && callExpr.StartsWith("/*", StringComparison.Ordinal))
+            {
+                var fallbackArgs = GetCallArguments(instruction, firstParamSlot, resolvedTarget);
+                var callComment = $"{callExpr}({string.Join(", ", fallbackArgs)})";
+                writer.Write(indent);
+                if (instruction.OpCode == OpCode.Call)
+                {
+                    var dest = FormatOperand(instruction.Operands[1]);
+                    writer.WriteLine($"{dest} = default {callComment};");
+                }
+                else
+                {
+                    writer.WriteLine($"// unresolved-call: {callComment};");
+                }
+                return;
+            }
+
             // Build the argument list: static calls start directly at firstParamSlot, instance calls
             // start right after the receiver. Unresolved externs keep all operands from firstParamSlot.
             var argsStartIdx = resolvedTarget == null
@@ -3233,6 +3922,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 return null;
 
             resolvedTarget = best;
+            var qualifiedTypeName = FormatTypeName(best.DeclaringType);
 
             var methodName = best.Name;
             var receiverIdx = instruction.OpCode == OpCode.Call ? 2 : 1;
@@ -3242,13 +3932,11 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
             {
                 var propName = methodName.Substring(4);
                 if (best.IsStatic)
-                    return $"__PROPGET__{typeName}.{propName}";
+                    return $"__PROPGET__{qualifiedTypeName}.{propName}";
                 // Instance getter
                 var getReceiver = instruction.Operands.Count > receiverIdx
-                    ? FormatOperand(instruction.Operands[receiverIdx])
+                    ? FormatReceiverOperand(instruction.Operands[receiverIdx], best.DeclaringType)
                     : "this";
-                if (IsConstantReceiver(getReceiver))
-                    getReceiver = "this";
                 return $"__PROPGET__{getReceiver}.{propName}";
             }
 
@@ -3259,18 +3947,16 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 if (best.IsStatic)
                 {
                     var value = instruction.Operands.Count > receiverIdx
-                        ? FormatOperand(instruction.Operands[receiverIdx])
+                        ? FormatRValueOperand(instruction.Operands[receiverIdx])
                         : "null";
-                    return $"__PROPSET__{typeName}.{propName} = {value}";
+                    return $"__PROPSET__{qualifiedTypeName}.{propName} = {value}";
                 }
                 // Instance setter
                 var setReceiver = instruction.Operands.Count > receiverIdx
-                    ? FormatOperand(instruction.Operands[receiverIdx])
+                    ? FormatReceiverOperand(instruction.Operands[receiverIdx], best.DeclaringType)
                     : "this";
-                if (IsConstantReceiver(setReceiver))
-                    setReceiver = "this";
                 var setValue = instruction.Operands.Count > receiverIdx + 1
-                    ? FormatOperand(instruction.Operands[receiverIdx + 1])
+                    ? FormatRValueOperand(instruction.Operands[receiverIdx + 1])
                     : "null";
                 return $"__PROPSET__{setReceiver}.{propName} = {setValue}";
             }
@@ -3279,7 +3965,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
             // the Newobj instruction that precedes the .ctor call. For CallVoid we suppress
             // the output entirely; for Call we emit `dest = new TypeName(args)`.
             if (methodName == ".ctor")
-                return $"__CTOR__{typeName}";
+                return $"__CTOR__{qualifiedTypeName}";
 
             // Skip operators, events — the known-method path handles those when the target is
             // a MethodAnalysisContext; for unresolved addresses we keep /* extern */ for now.
@@ -3289,12 +3975,10 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
 
             // Regular method call
             if (best.IsStatic)
-                return $"{typeName}.{methodName}";
+                return $"{qualifiedTypeName}.{methodName}";
             if (instruction.Operands.Count > receiverIdx)
             {
-                var receiver = FormatOperand(instruction.Operands[receiverIdx]);
-                if (IsConstantReceiver(receiver))
-                    return $"this.{methodName}";
+                var receiver = FormatReceiverOperand(instruction.Operands[receiverIdx], best.DeclaringType);
                 return $"{receiver}.{methodName}";
             }
             return $"this.{methodName}";
@@ -3311,24 +3995,20 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
         {
             var args = new List<object>();
             for (var i = argsStartIdx; i < instruction.Operands.Count; i++)
-                args.Add(instruction.Operands[i]);
+            {
+                var arg = instruction.Operands[i];
+                if (!IsMethodInfoOperand(arg))
+                    args.Add(arg);
+            }
 
-            // Drop a trailing method-info local.
-            if (args.Count > 0 && args[^1] is LocalVariable lastLocal && lastLocal.IsMethodInfo)
-                args.RemoveAt(args.Count - 1);
-
-            // If the target is known, trim trailing extra operands (such as null MethodInfo*) beyond its declared parameters.
+            // If the target is known, trim trailing extra operands (such as null MethodInfo* or dead ABI regs)
+            // beyond its declared C# parameter count.
             var targetMethod = resolvedTarget ?? instruction.Operands[0] as MethodAnalysisContext;
             if (targetMethod != null)
             {
                 var expected = targetMethod.Parameters.Count;
                 while (args.Count > expected)
-                {
-                    if (args.Count > 0 && (IsZero(args[^1]) || args[^1] is LocalVariable { IsMethodInfo: true }))
-                        args.RemoveAt(args.Count - 1);
-                    else
-                        break;
-                }
+                    args.RemoveAt(args.Count - 1);
             }
             // No known target: drop a single trailing zero (common stripped method-info leftover).
             else if (args.Count > 0 && IsZero(args[^1]) && args.Count > 1)
@@ -3336,7 +4016,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 args.RemoveAt(args.Count - 1);
             }
 
-            return args.Select(FormatOperand).ToList();
+            return args.Select(FormatRValueOperand).ToList();
         }
 
         private static readonly Dictionary<string, string> s_operatorMethods = new()
@@ -3380,6 +4060,16 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
 
         private void WriteReturn(IndentedTextWriter writer, Instruction instruction, string indent)
         {
+            var isVoidReturn = _method.ReturnType is { Namespace: "System", Name: "Void" };
+            if (isVoidReturn)
+            {
+                writer.Write(indent);
+                writer.WriteLine("return;");
+                return;
+            }
+
+            var isBoolReturn = _method.ReturnType is { Namespace: "System", Name: "Boolean" };
+
             // Inline `return returnValue;` when the return value was assigned in a predecessor block.
             if (instruction.Operands.Count > 0
                 && instruction.Operands[0] is LocalVariable rv && rv == _returnLocal
@@ -3393,6 +4083,11 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                     finalVal = _singleReturnValue;
                 if (finalVal != null)
                 {
+                    if (isBoolReturn)
+                    {
+                        if (finalVal == "0") finalVal = "false";
+                        else if (finalVal == "1") finalVal = "true";
+                    }
                     writer.Write(indent);
                     writer.WriteLine($"return {finalVal};");
                     return;
@@ -3401,7 +4096,14 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
 
             if (instruction.Operands.Count > 0)
             {
-                var value = FormatOperand(instruction.Operands[0]);
+                string value;
+                if (isBoolReturn && IsZero(instruction.Operands[0]))
+                    value = "false";
+                else if (isBoolReturn && IsNonNegativeInt(instruction.Operands[0]))
+                    value = "true";
+                else
+                    value = FormatRValueOperand(instruction.Operands[0]);
+
                 writer.Write(indent);
                 writer.WriteLine($"return {value};");
             }
@@ -3490,7 +4192,11 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
 
             var args = new List<string>();
             for (var i = 2; i < instruction.Operands.Count; i++)
-                args.Add(FormatOperand(instruction.Operands[i]));
+            {
+                var op = instruction.Operands[i];
+                if (!IsMethodInfoOperand(op))
+                    args.Add(FormatRValueOperand(op));
+            }
 
             writer.Write(indent);
             writer.WriteLine($"{dest} = new {type}({string.Join(", ", args)});");
@@ -3502,8 +4208,16 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 return;
 
             var dest = FormatOperand(instruction.Operands[0]);
-            var left = FormatOperand(instruction.Operands[1]);
-            var right = FormatOperand(instruction.Operands[2]);
+
+            // Suppress IL2CPP write-barrier address arithmetic (`this = this + 0x58` / assign to `this`)
+            if (dest == "this" || (instruction.Operands[0] is LocalVariable dLv && dLv.IsThis))
+                return;
+            if (instruction.OpCode == OpCode.Add && instruction.Operands[1] is LocalVariable addBase
+                && addBase.IsThis && IsIntConstant(instruction.Operands[2]))
+                return;
+
+            var left = FormatExprOperand(instruction.Operands[1]);
+            var right = FormatExprOperand(instruction.Operands[2]);
 
             // Suppress IL2CPP null-check flag computation: flag = [classLocal + 0x133] & 0x4
             if (instruction.OpCode == OpCode.And && instruction.Operands.Count >= 3
@@ -3537,7 +4251,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 return;
 
             var dest = FormatOperand(instruction.Operands[0]);
-            var src = FormatOperand(instruction.Operands[1]);
+            var src = FormatExprOperand(instruction.Operands[1]);
 
             var op = instruction.OpCode switch
             {
@@ -3556,8 +4270,16 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 return;
 
             var dest = FormatOperand(instruction.Operands[0]);
-            var left = FormatOperand(instruction.Operands[1]);
-            var right = FormatOperand(instruction.Operands[2]);
+
+            // Suppress IL2CPP write-barrier address arithmetic (`this = this + 0x58` / assign to `this`)
+            if (dest == "this" || (instruction.Operands[0] is LocalVariable dLv && dLv.IsThis))
+                return;
+            if (instruction.OpCode == OpCode.Add && instruction.Operands[1] is LocalVariable addBase
+                && addBase.IsThis && IsIntConstant(instruction.Operands[2]))
+                return;
+
+            var left = FormatExprOperand(instruction.Operands[1]);
+            var right = FormatExprOperand(instruction.Operands[2]);
 
             // Suppress IL2CPP metadata comparisons (e.g., [type + 0xE0] != 0)
             if (instruction.Operands[1] is MemoryOperand metaMem
@@ -3742,15 +4464,23 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
             return int.TryParse(receiver, out _);
         }
 
-        private static bool IsLikelyReferenceType(object operand)
+        private bool IsLikelyReferenceType(object operand)
         {
-            return operand switch
+            if (operand is LocalVariable local)
+                return local.IsThis || (local.Type != null && !IsValueType(local.Type));
+            if (operand is FieldReference field)
+                return field.Field?.FieldType != null && !IsValueType(field.Field.FieldType);
+            if (operand is MemoryOperand mem && mem.Base is LocalVariable baseLocal && mem.Index == null)
             {
-                LocalVariable local => local.IsThis || (local.Type != null && !IsValueType(local.Type)),
-                FieldReference field => field.Field?.FieldType != null && !IsValueType(field.Field.FieldType),
-                MethodAnalysisContext => false,
-                _ => false
-            };
+                var type = baseLocal.Type ?? (baseLocal.IsThis ? _method.DeclaringType : null);
+                if (type != null)
+                {
+                    var resolved = FindFieldByOffset(type, (long)mem.Addend);
+                    if (resolved?.FieldType != null)
+                        return !IsValueType(resolved.FieldType);
+                }
+            }
+            return false;
         }
 
         private static bool IsBooleanType(object operand)
@@ -3935,6 +4665,22 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
             }
         }
 
+        private string FormatRValueOperand(object operand)
+        {
+            var formatted = FormatOperand(operand);
+            return formatted.StartsWith("/* [", StringComparison.Ordinal)
+                ? $"default {formatted}"
+                : formatted;
+        }
+
+        private string FormatExprOperand(object operand, string fallbackLiteral = "0")
+        {
+            var formatted = FormatOperand(operand);
+            return formatted.StartsWith("/* [", StringComparison.Ordinal)
+                ? $"{fallbackLiteral} {formatted}"
+                : formatted;
+        }
+
         private string FormatOperand(object operand)
         {
             return operand switch
@@ -3949,8 +4695,8 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 float f => FormatFloat(f),
                 double d => $"{d}",
                 bool b => b ? "true" : "false",
-                TypeAnalysisContext type => CsFileUtils.GetTypeName(type),
-                MethodAnalysisContext method => $"{method.DeclaringType?.Name}.{method.Name}",
+                TypeAnalysisContext type => FormatTypeName(type),
+                MethodAnalysisContext method => FormatMemberCallExpression(method.DeclaringType, method.Name, null, true),
                 MemoryOperand mem => FormatMemoryOperand(mem),
                 Instruction instr => $"@{instr.Index}",
                 Block block => $"Block_{block.ID}",
@@ -3965,24 +4711,28 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
         /// </summary>
         private void BuildFriendlyLocalNames(ISILControlFlowGraph cfg)
         {
-            // Collect every local that appears in any operand, keyed by type FullName.
-            var typeCounts = new Dictionary<string, int>();
             var typeNames = new Dictionary<string, string>(); // FullName → friendly base name
             var localTypes = new Dictionary<string, string>(); // local name → type FullName
 
             // Collect parameter names so we never rename them
-            var paramNames = new HashSet<string>(
-                _method.ParameterLocals.Select(p => p.Name)
-            );
+            var rawParamNames = new HashSet<string>(
+                (_method.ParameterLocals ?? []).Where(p => !p.IsThis).Select(p => p.Name),
+                StringComparer.Ordinal);
+            foreach (var p in _method.Parameters)
+            {
+                if (!string.IsNullOrEmpty(p.ParameterName))
+                    rawParamNames.Add(p.ParameterName);
+            }
 
             void RegisterLocal(LocalVariable lv)
             {
-                if (lv == null || lv.IsThis || lv.IsReturn || lv.Name == "Il2CppMethodInfo")
+                if (lv == null || lv.IsThis || lv.IsReturn || lv.IsMethodInfo
+                    || lv.Name is "Il2CppMethodInfo" or "methodInfo")
                     return;
                 if (lv.Type == null)
                     return;
                 // Never rename method parameters away from their metadata name
-                if (paramNames.Contains(lv.Name))
+                if (rawParamNames.Contains(lv.Name))
                     return;
                 var key = lv.Type.FullName;
                 if (localTypes.ContainsKey(lv.Name))
@@ -3991,8 +4741,6 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
 
                 if (!typeNames.ContainsKey(key))
                     typeNames[key] = DeriveBaseName(lv.Type);
-                typeCounts.TryGetValue(key, out var cnt);
-                typeCounts[key] = cnt + 1;
             }
 
             foreach (var block in cfg.Blocks)
@@ -4021,17 +4769,31 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 }
             }
 
-            // Second pass: assign friendly names respecting occurrence counts.
-            var occurrenceCounts = new Dictionary<string, int>(); // FullName → how many assigned so far
+            // Second pass: assign collision-free friendly names keyed by base name and avoiding
+            // parameter names, keywords, or the enclosing class name.
+            var usedNames = new HashSet<string>(_sanitizedParamNames, StringComparer.Ordinal)
+            {
+                "this",
+                "returnValue",
+                "value"
+            };
+            if (_method.DeclaringType != null)
+                usedNames.Add(CsFileUtils.GetConstructorTypeName(_method.DeclaringType));
+
+            var baseNameCounts = new Dictionary<string, int>(StringComparer.Ordinal);
             foreach (var kvp in localTypes)
             {
-                var fullName = kvp.Value;
-                var baseName = typeNames[fullName];
-                occurrenceCounts.TryGetValue(fullName, out var idx);
-                occurrenceCounts[fullName] = idx + 1;
-
-                var friendly = idx == 0 ? baseName : $"{baseName}{idx + 1}";
-                _friendlyLocalNames[kvp.Key] = friendly;
+                var baseName = typeNames[kvp.Value];
+                baseNameCounts.TryGetValue(baseName, out var count);
+                count++;
+                var candidate = count == 1 ? baseName : $"{baseName}{count}";
+                while (!usedNames.Add(candidate))
+                {
+                    count++;
+                    candidate = $"{baseName}{count}";
+                }
+                baseNameCounts[baseName] = count;
+                _friendlyLocalNames[kvp.Key] = candidate;
             }
         }
 
@@ -4050,6 +4812,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                     or "Single" or "Double" or "Decimal" or "SByte" or "Byte" => "num",
                 "Char" => "ch",
                 "String" => "text",
+                "Object" => "obj",
                 "IntPtr" or "UIntPtr" => "ptr",
                 _ => CamelCase(name)
             };
@@ -4067,10 +4830,14 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
             var idx = name.IndexOf('`');
             if (idx >= 0)
                 name = name.Substring(0, idx);
-            var result = char.ToLowerInvariant(name[0]) + (name.Length > 1 ? name.Substring(1) : "");
+            if (name.Length == 0)
+                return isArray ? "valArray" : "val";
+            var sanitized = CsFileUtils.SanitizeIdentifier(name);
+            var trimmed = sanitized.StartsWith("@", StringComparison.Ordinal) ? sanitized[1..] : sanitized;
+            var result = char.ToLowerInvariant(trimmed[0]) + (trimmed.Length > 1 ? trimmed[1..] : "");
             if (isArray)
                 result += "Array";
-            return result;
+            return CsFileUtils.SanitizeIdentifier(result);
         }
 
         private string FormatLocalName(LocalVariable local)
@@ -4080,7 +4847,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
             if (local.IsMethodInfo && local.Type is RuntimeMethodInfoAnalysisContext methodInfo)
                 return $"methodof({methodInfo.RepresentedMethod.DeclaringType?.Name}.{methodInfo.RepresentedMethod.Name})";
             if (local.Type is RuntimeClassTypeAnalysisContext classType)
-                return $"typeof({CsFileUtils.GetTypeName(classType.RepresentedType)})";
+                return $"typeof({FormatTypeName(classType.RepresentedType)})";
             if (local.Name == "Il2CppMethodInfo")
                 return "Il2CppType";
             return local.Name;
@@ -4103,12 +4870,16 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
             if (!_method.IsStatic && _method.DeclaringType != null && local.Type != null
                 && local.Type.FullName == _method.DeclaringType.FullName)
                 return "this";
+            if (_paramNameRemap.TryGetValue(name, out var safeParam))
+                return safeParam;
             return ApplyFriendlyName(name);
         }
 
         private string ApplyFriendlyName(string rawName)
         {
-            return _friendlyLocalNames.TryGetValue(rawName, out var friendly) ? friendly : rawName;
+            if (_friendlyLocalNames.TryGetValue(rawName, out var friendly))
+                return friendly;
+            return CsFileUtils.SanitizeIdentifier(rawName);
         }
 
         private string FormatFieldReference(FieldReference field)
@@ -4119,7 +4890,10 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 return "this";
 
             var localName = ResolveLocalName(field.Local);
-            var fieldName = IsGeneratedClosureType(field.Field.DeclaringType) ? CleanClosureFieldName(field.Field.Name, field.Field.DeclaringType) : field.Field.Name;
+            if (field.Field.Name == "m_value" && field.Field.DeclaringType?.Namespace == "System"
+                && IsPrimitiveTypeName(field.Field.DeclaringType.Name))
+                return localName;
+            var fieldName = FormatFieldMemberName(field.Field.Name, field.Field.DeclaringType);
             return $"{localName}.{fieldName}";
         }
 
@@ -4158,7 +4932,12 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
             switch (instr.OpCode)
             {
                 case OpCode.Move when instr.Operands.Count >= 2:
-                    return FormatOperand(instr.Operands[1]);
+                    if (_method.ReturnType is { Namespace: "System", Name: "Boolean" })
+                    {
+                        if (IsZero(instr.Operands[1])) return "false";
+                        if (IsNonNegativeInt(instr.Operands[1])) return "true";
+                    }
+                    return FormatRValueOperand(instr.Operands[1]);
 
                 case OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide
                     or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.And or OpCode.Or or OpCode.Xor
@@ -4176,11 +4955,11 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                         OpCode.Xor => "^",
                         _ => "?"
                     };
-                    return $"{FormatOperand(instr.Operands[1])} {bop} {FormatOperand(instr.Operands[2])}";
+                    return $"{FormatExprOperand(instr.Operands[1])} {bop} {FormatExprOperand(instr.Operands[2])}";
 
                 case OpCode.Not or OpCode.Negate when instr.Operands.Count >= 2:
                     var uop = instr.OpCode == OpCode.Not ? "~" : "-";
-                    return $"{uop}{FormatOperand(instr.Operands[1])}";
+                    return $"{uop}{FormatExprOperand(instr.Operands[1])}";
 
                 // Call/Newobj definitions are left as-is (returning a reconstructed call here would
                 // duplicate WriteCall's logic and risk divergence); the same-block inline already
@@ -4197,9 +4976,9 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
         {
             return operand switch
             {
-                RuntimeClassTypeAnalysisContext classType => CsFileUtils.GetTypeName(classType.RepresentedType),
-                TypeAnalysisContext type => CsFileUtils.GetTypeName(type),
-                LocalVariable local => local.Type != null ? CsFileUtils.GetTypeName(local.Type) : "object",
+                RuntimeClassTypeAnalysisContext classType => FormatTypeName(classType.RepresentedType),
+                TypeAnalysisContext type => FormatTypeName(type),
+                LocalVariable local => local.Type != null ? FormatTypeName(local.Type) : "object",
                 _ => "object"
             };
         }
@@ -4213,6 +4992,15 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 var literal = TryResolveConstLiteral(mem.Addend);
                 if (literal != null)
                     return literal;
+            }
+
+            // Array length pattern: [arr + 0x18] on 64-bit (0x0C on 32-bit)
+            if (mem.Base is LocalVariable arrLenLocal && mem.Index == null
+                && arrLenLocal.Type is SzArrayTypeAnalysisContext or ArrayTypeAnalysisContext)
+            {
+                var lengthOffset = _method.AppContext.Binary?.is32Bit == true ? 0x0CL : 0x18L;
+                if ((long)mem.Addend == lengthOffset)
+                    return $"{ResolveLocalName(arrLenLocal)}.Length";
             }
 
             // Try to resolve to a field if base is a known type (walking the base-type hierarchy,
@@ -4229,7 +5017,10 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                     if (baseName != "this" && !_method.IsStatic && _method.DeclaringType != null
                         && _method.DeclaringType.Fields.Any(f => f.Name == field.Name))
                         baseName = "this";
-                    return $"{baseName}.{CleanClosureFieldName(field.Name, field.DeclaringType)}";
+                    if (field.Name == "m_value" && field.DeclaringType?.Namespace == "System"
+                        && IsPrimitiveTypeName(field.DeclaringType.Name))
+                        return baseName;
+                    return $"{baseName}.{FormatFieldMemberName(field.Name, field.DeclaringType)}";
                 }
 
                 // Offset lands inside a struct/vector field (e.g. this.worldPos.z).
@@ -4243,7 +5034,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                         if (baseName != "this" && !_method.IsStatic && _method.DeclaringType != null
                             && _method.DeclaringType.Fields.Any(f => f.Name == enclosing.Value.field.Name))
                             baseName = "this";
-                        return $"{baseName}.{CleanClosureFieldName(enclosing.Value.field.Name, enclosing.Value.field.DeclaringType)}.{comp}";
+                        return $"{baseName}.{FormatFieldMemberName(enclosing.Value.field.Name, enclosing.Value.field.DeclaringType)}.{comp}";
                     }
                 }
             }
@@ -4258,7 +5049,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                     if (field.Name == "<>4__this")
                         return "this";
                     var baseName = "this";
-                    return $"{baseName}.{CleanClosureFieldName(field.Name, field.DeclaringType)}";
+                    return $"{baseName}.{FormatFieldMemberName(field.Name, field.DeclaringType)}";
                 }
 
                 var enclosing = FindEnclosingField(_method.DeclaringType, (long)mem.Addend);
@@ -4266,7 +5057,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 {
                     var comp = GetVectorComponentName(enclosing.Value.field.FieldType, enclosing.Value.subOffset);
                     if (comp != null)
-                        return $"this.{CleanClosureFieldName(enclosing.Value.field.Name, enclosing.Value.field.DeclaringType)}.{comp}";
+                        return $"this.{FormatFieldMemberName(enclosing.Value.field.Name, enclosing.Value.field.DeclaringType)}.{comp}";
                 }
             }
 
@@ -4314,7 +5105,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
 
                 var f = BitConverter.ToSingle(bytes, 0);
                 var fLooksLikeLiteral = !float.IsNaN(f) && !float.IsInfinity(f)
-                    && Math.Abs(f) < 1e30
+                    && (f == 0f || (Math.Abs(f) >= 1e-7f && Math.Abs(f) < 1e30f))
                     && !(Math.Abs(f) >= 1e7 && f == Math.Truncate(f)); // large integers are likely pointers
                 if (fLooksLikeLiteral)
                 {
@@ -4327,7 +5118,7 @@ public class CSharpSourceOutputFormat : Cpp2IlOutputFormat
                 {
                     var d = BitConverter.ToDouble(bytes, 0);
                     var dLooksLikeLiteral = !double.IsNaN(d) && !double.IsInfinity(d)
-                        && Math.Abs(d) < 1e300
+                        && (d == 0.0 || (Math.Abs(d) >= 1e-12 && Math.Abs(d) < 1e300))
                         && !(Math.Abs(d) >= 1e15 && d == Math.Truncate(d));
                     if (dLooksLikeLiteral)
                     {

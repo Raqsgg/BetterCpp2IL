@@ -1,3 +1,5 @@
+using System;
+using System.Globalization;
 using System.Reflection;
 using System.Text;
 using Cpp2IL.Core.Utils;
@@ -107,23 +109,55 @@ public class ParameterAnalysisContext : HasCustomAttributesAndName, IParameterIn
         if (string.IsNullOrEmpty(ParameterName))
             result.Append("unnamed_param_").Append(ParameterIndex);
         else
-            result.Append(ParameterName);
+            result.Append(CsFileUtils.SanitizeIdentifier(ParameterName));
 
         if (Attributes.HasFlag(ParameterAttributes.HasDefault))
         {
-            var defaultValue = DefaultValue!.ContainedDefaultValue;
-            if (defaultValue is string stringDefaultValue)
-                defaultValue = $"\"{stringDefaultValue}\"";
-            else if (defaultValue is bool boolDefaultValue)
-                defaultValue = boolDefaultValue.ToString().ToLowerInvariant();
-            else if (defaultValue is null)
-                defaultValue = "null";
+            var rawDefaultValue = DefaultValue!.ContainedDefaultValue;
+            var defaultValue = rawDefaultValue switch
+            {
+                string s => $"\"{EscapeCSharpString(s)}\"",
+                char ch => $"'{EscapeCSharpChar(ch)}'",
+                bool b => b.ToString().ToLowerInvariant(),
+                float f when float.IsNaN(f) => "float.NaN",
+                float f when float.IsPositiveInfinity(f) => "float.PositiveInfinity",
+                float f when float.IsNegativeInfinity(f) => "float.NegativeInfinity",
+                float f => f.ToString("R", CultureInfo.InvariantCulture) + "f",
+                double d when double.IsNaN(d) => "double.NaN",
+                double d when double.IsPositiveInfinity(d) => "double.PositiveInfinity",
+                double d when double.IsNegativeInfinity(d) => "double.NegativeInfinity",
+                double d => d.ToString("R", CultureInfo.InvariantCulture),
+                decimal m => m.ToString(CultureInfo.InvariantCulture) + "m",
+                null => "default",
+                _ => Convert.ToString(rawDefaultValue, CultureInfo.InvariantCulture)
+            };
 
             result.Append(" = ").Append(defaultValue);
         }
 
         return result.ToString();
     }
+
+    private static string EscapeCSharpString(string value)
+        => value
+            .Replace("\\", "\\\\")
+            .Replace("\"", "\\\"")
+            .Replace("\0", "\\0")
+            .Replace("\r", "\\r")
+            .Replace("\n", "\\n")
+            .Replace("\t", "\\t");
+
+    private static string EscapeCSharpChar(char value)
+        => value switch
+        {
+            '\\' => "\\\\",
+            '\'' => "\\'",
+            '\0' => "\\0",
+            '\r' => "\\r",
+            '\n' => "\\n",
+            '\t' => "\\t",
+            _ => value.ToString()
+        };
 
     #region StableNameDotNet implementation
 

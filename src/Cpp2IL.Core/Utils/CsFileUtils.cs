@@ -1,5 +1,7 @@
 using System;
 using System.CodeDom.Compiler;
+using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using System.Text;
 using Cpp2IL.Core.Logging;
@@ -233,12 +235,124 @@ public static class CsFileUtils
     /// </summary>
     /// <param name="method">The method to generate keywords for</param>
     /// <param name="parentVisibility">The visibility of the parent, used to determine if the method's visibility should be included</param>
+    private static readonly HashSet<string> CSharpKeywords = new(StringComparer.Ordinal)
+    {
+        "abstract", "as", "base", "bool", "break", "byte", "case", "catch", "char", "checked",
+        "class", "const", "continue", "decimal", "default", "delegate", "do", "double", "else", "enum",
+        "event", "explicit", "extern", "false", "finally", "fixed", "float", "for", "foreach", "goto",
+        "if", "implicit", "in", "int", "interface", "internal", "is", "lock", "long", "namespace",
+        "new", "null", "object", "operator", "out", "override", "params", "private", "protected", "public",
+        "readonly", "ref", "return", "sbyte", "sealed", "short", "sizeof", "stackalloc", "static", "string",
+        "struct", "switch", "this", "throw", "true", "try", "typeof", "uint", "ulong", "unchecked",
+        "unsafe", "ushort", "using", "virtual", "void", "volatile", "while"
+    };
+
+    /// <summary>
+    /// Returns true if the member name appears to be an explicit interface implementation
+    /// (contains a '.' outside generic angle brackets and not at index 0 like .ctor/.cctor).
+    /// </summary>
+    public static bool IsExplicitInterfaceMemberName(string? name)
+    {
+        if (string.IsNullOrEmpty(name))
+            return false;
+
+        var angleDepth = 0;
+        for (var i = 0; i < name.Length; i++)
+        {
+            var c = name[i];
+            if (c == '<')
+                angleDepth++;
+            else if (c == '>' && angleDepth > 0)
+                angleDepth--;
+            else if (c == '.' && angleDepth == 0 && i > 0)
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Formats a C#-safe identifier from a potentially compiler-generated metadata name or reserved keyword.
+    /// </summary>
+    public static string SanitizeIdentifier(string? name, bool allowExplicitInterface = false)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            return "_unnamed";
+
+        if (allowExplicitInterface && IsExplicitInterfaceMemberName(name))
+            return name;
+
+        var needsCharSanitize = false;
+        for (var i = 0; i < name.Length; i++)
+        {
+            var c = name[i];
+            if (!(char.IsLetterOrDigit(c) || c == '_'))
+            {
+                needsCharSanitize = true;
+                break;
+            }
+        }
+
+        string sanitized;
+        if (!needsCharSanitize)
+        {
+            sanitized = name;
+        }
+        else
+        {
+            var sb = new StringBuilder(name.Length);
+            for (var i = 0; i < name.Length; i++)
+            {
+                var c = name[i];
+                sb.Append(char.IsLetterOrDigit(c) || c == '_' ? c : '_');
+            }
+            sanitized = sb.ToString();
+        }
+
+        if (char.IsDigit(sanitized[0]))
+            sanitized = "_" + sanitized;
+
+        return CSharpKeywords.Contains(sanitized) ? "@" + sanitized : sanitized;
+    }
+
+    /// <summary>
+    /// Sanitizes a type base name, optionally stripping the trailing generic arity suffix (`N).
+    /// </summary>
+    public static string SanitizeTypeBaseName(string? rawName, bool stripGenericArity)
+    {
+        if (string.IsNullOrWhiteSpace(rawName))
+            return "_UnnamedType";
+
+        if (stripGenericArity)
+        {
+            var backTickIndex = rawName.LastIndexOf('`');
+            if (backTickIndex > 0)
+                rawName = rawName[..backTickIndex];
+        }
+
+        return SanitizeIdentifier(rawName);
+    }
+
+    /// <summary>
+    /// Returns the short type name without generic arity or type argument lists, suitable for constructor declarations.
+    /// </summary>
+    public static string GetConstructorTypeName(TypeAnalysisContext type)
+        => SanitizeTypeBaseName(type.Name, stripGenericArity: type.GenericParameters.Count > 0 || type.Name.IndexOf('`') > 0);
+
     public static string GetKeyWordsForMethod(MethodAnalysisContext method, MethodAttributes? parentVisibility = null)
     {
+        if (!(method.DeclaringType?.IsInterface ?? false) && IsExplicitInterfaceMemberName(method.Name))
+            return string.Empty;
+
         var sb = new StringBuilder();
 
         if (method.Visibility != parentVisibility)
-            sb.Append(GetAccessModifiers(method)).Append(' ');
+        {
+            var isInterfaceMoveNext = method.Name == "MoveNext"
+                && method.Visibility == MethodAttributes.Private
+                && method.DeclaringType?.InterfaceContexts.Any(i => i.Name is "IEnumerator" || i.Name.StartsWith("IEnumerator`", StringComparison.Ordinal)) == true;
+            sb.Append(isInterfaceMoveNext ? "public" : GetAccessModifiers(method)).Append(' ');
+        }
 
         if (parentVisibility is null)
         {
@@ -283,6 +397,9 @@ public static class CsFileUtils
     /// <param name="prop">The property to generate keywords for</param>
     public static string GetKeyWordsForProperty(PropertyAnalysisContext prop)
     {
+        if (!prop.DeclaringType.IsInterface && IsExplicitInterfaceMemberName(prop.Name))
+            return string.Empty;
+
         var sb = new StringBuilder();
 
         sb.Append(GetAccessModifiers(prop)).Append(' ');
@@ -369,14 +486,26 @@ public static class CsFileUtils
 
         if (type is GenericInstanceTypeAnalysisContext genericInstanceType)
         {
-            var genericTypeName = GetTypeName(genericInstanceType.GenericType);
-            var backTickIndex = genericTypeName.LastIndexOf('`');
-            return backTickIndex > 0 ? genericTypeName[..backTickIndex] : genericTypeName;
+            var genericType = genericInstanceType.GenericType;
+            var declaringParamCount = genericType.DeclaringType?.GenericParameters.Count ?? 0;
+            var baseName = SanitizeTypeBaseName(genericType.Name, stripGenericArity: true);
+            var prefix = declaringParamCount > 0 && genericInstanceType.DeclaringType != null
+                ? GetTypeName(genericInstanceType.DeclaringType) + "."
+                : string.Empty;
+
+            var ownArgs = declaringParamCount > 0 && genericInstanceType.GenericArguments.Count >= declaringParamCount
+                ? genericInstanceType.GenericArguments.Skip(declaringParamCount)
+                : genericInstanceType.GenericArguments;
+
+            var formattedArgs = ownArgs.Select(GetTypeName).ToList();
+            return formattedArgs.Count > 0
+                ? $"{prefix}{baseName}<{string.Join(", ", formattedArgs)}>"
+                : $"{prefix}{baseName}";
         }
 
         if (type.Namespace is "System")
         {
-            return type.Name switch
+            var builtin = type.Name switch
             {
                 "Void" => "void",
                 "Boolean" => "bool",
@@ -396,13 +525,26 @@ public static class CsFileUtils
                 "UIntPtr" => "nuint",
                 "String" => "string",
                 "Object" => "object",
-                _ => type.Name,
+                _ => null,
             };
+
+            if (builtin != null)
+                return builtin;
         }
-        else
+
+        if (type.GenericParameters.Count > 0)
         {
-            return type.Name;
+            var declaringParamCount = type.DeclaringType?.GenericParameters.Count ?? 0;
+            var ownParams = type.GenericParameters.Skip(declaringParamCount)
+                .Select(p => SanitizeIdentifier(p.Name))
+                .ToList();
+            var baseName = SanitizeTypeBaseName(type.Name, stripGenericArity: true);
+            return ownParams.Count > 0
+                ? $"{baseName}<{string.Join(", ", ownParams)}>"
+                : baseName;
         }
+
+        return SanitizeIdentifier(type.Name);
     }
 
     /// <summary>
@@ -414,7 +556,9 @@ public static class CsFileUtils
     public static void WriteInheritanceInfo(TypeAnalysisContext type, IndentedTextWriter writer)
     {
         var baseType = type.BaseType;
-        var needsBaseClass = baseType is not ReferencedTypeAnalysisContext and ({ Namespace: not "System" } or { Name: not "Object" and not "ValueType" and not "Enum" and not "MulticastDelegate" });
+        var needsBaseClass = baseType is not null
+            and (not ReferencedTypeAnalysisContext or GenericInstanceTypeAnalysisContext)
+            and ({ Namespace: not "System" } or { Name: not "Object" and not "ValueType" and not "Enum" and not "MulticastDelegate" });
         if (needsBaseClass)
         {
             writer.Write(" : ");
@@ -425,18 +569,30 @@ public static class CsFileUtils
         if (type.InterfaceContexts.Count <= 0)
             return;
 
+        var uniqueInterfaces = new List<string>();
+        var seenInterfaces = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var iface in type.InterfaceContexts)
+        {
+            var ifaceName = GetTypeName(iface);
+            if (seenInterfaces.Add(ifaceName))
+                uniqueInterfaces.Add(ifaceName);
+        }
+
+        if (uniqueInterfaces.Count == 0)
+            return;
+
         if (!needsBaseClass)
             writer.Write(" : ");
 
         var addComma = needsBaseClass;
-        foreach (var iface in type.InterfaceContexts)
+        foreach (var ifaceName in uniqueInterfaces)
         {
             if (addComma)
                 writer.Write(", ");
 
             addComma = true;
 
-            writer.Write(GetTypeName(iface));
+            writer.Write(ifaceName);
         }
     }
 }
